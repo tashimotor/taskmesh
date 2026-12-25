@@ -5,7 +5,8 @@ use rusqlite::Connection;
 use taskmesh_core::config::{SnoozeSyncMode, SubtasksSqliteMode};
 use taskmesh_core::provider::TaskProvider;
 use taskmesh_provider_apple::{
-    AppleRemindersProvider, load_subtask_parents, probe_subtasks_available,
+    AppleRemindersProvider, RemindersAuthStatus, SubtasksProbeStatus, load_subtask_parents,
+    probe_subtasks_available, probe_subtasks_status, reminders_authorization_status,
 };
 use uuid::Uuid;
 
@@ -250,4 +251,148 @@ fn capabilities_reflect_subtasks_sqlite_availability() {
         missing_dir,
     );
     assert!(!unavailable.capabilities().subtasks_read);
+}
+
+#[test]
+fn probe_subtasks_status_reports_available_for_valid_store() {
+    let dir = TempDir::new();
+    let conn = Connection::open(dir.db_path("Data-1.sqlite")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE ZREMCDREMINDER (
+            Z_PK INTEGER PRIMARY KEY,
+            ZCKIDENTIFIER TEXT,
+            ZPARENTREMINDER INTEGER
+        );",
+    )
+    .unwrap();
+    drop(conn);
+
+    assert_eq!(
+        probe_subtasks_status(Some(&dir.0)),
+        SubtasksProbeStatus::Available { readable_dbs: 1 }
+    );
+    assert!(probe_subtasks_available(Some(&dir.0)));
+}
+
+#[test]
+fn probe_subtasks_status_reports_unavailable_for_missing_or_incompatible_store() {
+    let missing = std::env::temp_dir().join(format!("taskmesh-missing-probe-{}", Uuid::new_v4()));
+    assert!(matches!(
+        probe_subtasks_status(Some(&missing)),
+        SubtasksProbeStatus::Unavailable { .. }
+    ));
+
+    let empty = TempDir::new();
+    assert!(matches!(
+        probe_subtasks_status(Some(&empty.0)),
+        SubtasksProbeStatus::Unavailable { .. }
+    ));
+
+    let incompatible = TempDir::new();
+    let conn = Connection::open(incompatible.db_path("Data-1.sqlite")).unwrap();
+    conn.execute_batch("CREATE TABLE OTHER_TABLE (id INTEGER PRIMARY KEY);")
+        .unwrap();
+    drop(conn);
+    assert!(matches!(
+        probe_subtasks_status(Some(&incompatible.0)),
+        SubtasksProbeStatus::Unavailable { .. }
+    ));
+}
+
+#[cfg(unix)]
+struct ModeGuard {
+    path: PathBuf,
+    restore_mode: u32,
+}
+
+#[cfg(unix)]
+impl ModeGuard {
+    fn lock(path: PathBuf, restore_mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        Self { path, restore_mode }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.restore_mode));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_subtasks_status_reports_permission_denied_for_unreadable_store() {
+    use std::io;
+
+    let dir = TempDir::new();
+    let _guard = ModeGuard::lock(dir.0.clone(), 0o700);
+
+    match fs::read_dir(&dir.0) {
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
+        Ok(_) => return,
+        Err(err) => panic!("unexpected read_dir error on 0o000 directory: {err}"),
+    }
+
+    match probe_subtasks_status(Some(&dir.0)) {
+        SubtasksProbeStatus::PermissionDenied { path, detail } => {
+            assert_eq!(path, dir.0);
+            assert!(!detail.is_empty());
+        }
+        other => panic!("expected PermissionDenied, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_subtasks_status_reports_permission_denied_for_unreadable_sqlite_file() {
+    use std::io;
+
+    let dir = TempDir::new();
+    let db = dir.db_path("Data-1.sqlite");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE ZREMCDREMINDER (
+            Z_PK INTEGER PRIMARY KEY,
+            ZCKIDENTIFIER TEXT,
+            ZPARENTREMINDER INTEGER
+        );",
+    )
+    .unwrap();
+    drop(conn);
+
+    let _guard = ModeGuard::lock(db.clone(), 0o600);
+
+    match fs::File::open(&db) {
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {}
+        Ok(_) => return,
+        Err(err) => panic!("unexpected File::open error on 0o000 file: {err}"),
+    }
+
+    match probe_subtasks_status(Some(&dir.0)) {
+        SubtasksProbeStatus::PermissionDenied { path, detail } => {
+            assert_eq!(path, db);
+            assert!(!detail.is_empty());
+        }
+        other => panic!("expected PermissionDenied, got {other:?}"),
+    }
+}
+
+#[test]
+fn reminders_authorization_status_is_callable_without_prompt() {
+    let status = reminders_authorization_status();
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(status, RemindersAuthStatus::Unknown(0));
+    #[cfg(target_os = "macos")]
+    assert!(matches!(
+        status,
+        RemindersAuthStatus::FullAccess
+            | RemindersAuthStatus::Denied
+            | RemindersAuthStatus::Restricted
+            | RemindersAuthStatus::WriteOnly
+            | RemindersAuthStatus::NotDetermined
+            | RemindersAuthStatus::Unknown(_)
+    ));
 }

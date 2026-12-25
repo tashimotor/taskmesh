@@ -19,6 +19,40 @@ const PROVIDER_ID: &str = "apple";
 /// Seconds past the due timestamp before an absolute alarm counts as a snooze.
 pub const SNOOZE_THRESHOLD_SECS: i64 = 60;
 
+/// Current TCC authorization status for Apple Reminders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemindersAuthStatus {
+    FullAccess,
+    Denied,
+    Restricted,
+    WriteOnly,
+    NotDetermined,
+    Unknown(isize),
+}
+
+/// Returns the current EventKit authorization status for Apple Reminders without prompting TCC.
+#[cfg(target_os = "macos")]
+pub fn reminders_authorization_status() -> RemindersAuthStatus {
+    use objc2_event_kit::{EKAuthorizationStatus, EKEntityType, EKEventStore};
+
+    // SAFETY: Class method querying current TCC authorization status for reminders without prompting.
+    let status = unsafe { EKEventStore::authorizationStatusForEntityType(EKEntityType::Reminder) };
+    match status {
+        EKAuthorizationStatus::FullAccess => RemindersAuthStatus::FullAccess,
+        EKAuthorizationStatus::Denied => RemindersAuthStatus::Denied,
+        EKAuthorizationStatus::Restricted => RemindersAuthStatus::Restricted,
+        EKAuthorizationStatus::WriteOnly => RemindersAuthStatus::WriteOnly,
+        EKAuthorizationStatus::NotDetermined => RemindersAuthStatus::NotDetermined,
+        other => RemindersAuthStatus::Unknown(other.0),
+    }
+}
+
+/// Returns the current Reminders authorization status (`Unknown(0)` outside macOS).
+#[cfg(not(target_os = "macos"))]
+pub fn reminders_authorization_status() -> RemindersAuthStatus {
+    RemindersAuthStatus::Unknown(0)
+}
+
 /// Tracks the last EventKit write timestamp to suppress self-inflicted change notifications.
 #[derive(Clone, Debug, Default)]
 pub struct EchoWindow {

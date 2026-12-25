@@ -1,0 +1,41 @@
+name: Bug report
+description: Report reproducible unexpected behavior in TaskMesh
+labels:
+  - bug
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: Describe what broke and which command or workflow triggered it.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the commands or actions needed to trigger the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+      description: State what you expected to happen and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Provide your macOS version, Rust version, and `taskmesh --version` output.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Sanitized doctor output (optional)
+      description: Paste `taskmesh doctor` output after removing client IDs, tokens, secrets, email addresses, and personal paths.
+      render: text
+    validations:
+      required: false

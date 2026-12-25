@@ -14,7 +14,7 @@ pub const DEFAULT_GOOGLE_ACCOUNT: &str = "default";
 pub const DEFAULT_GOOGLE_ENDPOINT: &str = "https://tasksmcp.googleapis.com/mcp/v1";
 pub const DEFAULT_GOOGLE_LIST: &str = "~default";
 pub const DEFAULT_APPLE_LIST: &str = "Google Tasks";
-pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 60;
+pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 180;
 pub const DEFAULT_FULL_SYNC_INTERVAL_HOURS: u64 = 6;
 pub const DEFAULT_DEBOUNCE_MS: u64 = 1500;
 pub const DEFAULT_MAX_DELETES_PER_CYCLE: usize = 20;
@@ -43,6 +43,14 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Creates an empty configuration with default settings and no sync groups.
+    pub fn empty() -> Self {
+        Self {
+            groups: Vec::new(),
+            ..Self::default()
+        }
+    }
+
     /// Parses a TOML configuration document and validates all constraints.
     pub fn parse_toml(input: &str) -> Result<Self> {
         let config: Self = toml::from_str(input)?;
@@ -63,10 +71,8 @@ impl AppConfig {
         crate::auth::write_file_atomic(path, serialized.as_bytes(), false)
     }
 
-    /// Returns the sorted unique Google account names referenced by profiles or group endpoints.
-    ///
-    /// Returns `["default"]` when no Google account names appear in either source.
-    pub fn google_accounts(&self) -> Vec<String> {
+    /// Returns sorted unique Google account names from configured profiles or group endpoints.
+    pub fn configured_google_accounts(&self) -> Vec<String> {
         let mut accounts: BTreeSet<String> =
             self.providers.google.accounts.keys().cloned().collect();
         for group in &self.groups {
@@ -76,11 +82,155 @@ impl AppConfig {
                 }
             }
         }
-        if accounts.is_empty() {
-            vec![DEFAULT_GOOGLE_ACCOUNT.to_string()]
-        } else {
-            accounts.into_iter().collect()
+        accounts.into_iter().collect()
+    }
+
+    /// Returns sorted unique Google account names referenced by sync group endpoints.
+    pub fn active_google_accounts(&self, group_filter: Option<&str>) -> Result<Vec<String>> {
+        let groups: Vec<&SyncGroupConfig> = match group_filter {
+            Some(group_id) => {
+                let group = self
+                    .groups
+                    .iter()
+                    .find(|g| g.id == group_id)
+                    .ok_or_else(|| TaskMeshError::NotFound(format!("sync group '{group_id}'")))?;
+                vec![group]
+            }
+            None => self.groups.iter().collect(),
+        };
+        let mut accounts = BTreeSet::new();
+        for group in groups {
+            for endpoint in &group.endpoints {
+                if endpoint.provider == ProviderKind::Google {
+                    accounts.insert(endpoint.account_name().to_string());
+                }
+            }
         }
+        Ok(accounts.into_iter().collect())
+    }
+
+    /// Reports whether any configured sync group includes an endpoint for `kind`.
+    pub fn uses_provider(&self, kind: ProviderKind) -> bool {
+        self.groups
+            .iter()
+            .any(|group| group.endpoints.iter().any(|ep| ep.provider == kind))
+    }
+
+    /// Returns the sorted unique Google account names referenced by profiles or group endpoints.
+    pub fn google_accounts(&self) -> Vec<String> {
+        self.configured_google_accounts()
+    }
+
+    /// Adds a new named Google account profile after validating its label and configuration.
+    pub fn add_google_account(&mut self, label: &str, profile: GoogleAccountConfig) -> Result<()> {
+        validate_account_name(label)?;
+        if self.providers.google.accounts.contains_key(label) {
+            return Err(TaskMeshError::Config(format!(
+                "google account '{label}' already exists"
+            )));
+        }
+        let mut next = self.clone();
+        next.providers
+            .google
+            .accounts
+            .insert(label.to_string(), profile);
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Removes a Google account profile when no sync group endpoint references it.
+    pub fn remove_google_account(&mut self, label: &str) -> Result<()> {
+        for group in &self.groups {
+            if group
+                .endpoints
+                .iter()
+                .any(|ep| ep.provider == ProviderKind::Google && ep.account_name() == label)
+            {
+                return Err(TaskMeshError::Config(format!(
+                    "cannot remove google account '{label}': still referenced by sync group '{}'",
+                    group.id
+                )));
+            }
+        }
+        let mut next = self.clone();
+        if next.providers.google.accounts.remove(label).is_none() {
+            return Err(TaskMeshError::NotFound(format!("google account '{label}'")));
+        }
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Appends a sync group and commits the change only if the resulting configuration is valid.
+    pub fn add_group(&mut self, group: SyncGroupConfig) -> Result<()> {
+        let mut next = self.clone();
+        next.groups.push(group);
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Replaces an existing sync group matched by `id` when the resulting configuration is valid.
+    pub fn update_group(&mut self, group: SyncGroupConfig) -> Result<()> {
+        let mut next = self.clone();
+        let target = next
+            .groups
+            .iter_mut()
+            .find(|existing| existing.id == group.id)
+            .ok_or_else(|| TaskMeshError::NotFound(format!("sync group '{}'", group.id)))?;
+        *target = group;
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Removes and returns a sync group matched by `group_id`.
+    pub fn remove_group(&mut self, group_id: &str) -> Result<SyncGroupConfig> {
+        let mut next = self.clone();
+        let pos = next
+            .groups
+            .iter()
+            .position(|group| group.id == group_id)
+            .ok_or_else(|| TaskMeshError::NotFound(format!("sync group '{group_id}'")))?;
+        let removed = next.groups.remove(pos);
+        next.validate()?;
+        *self = next;
+        Ok(removed)
+    }
+
+    /// Builds a valid, unique lowercase ASCII group ID slug from `hint`.
+    pub fn suggest_group_id(&self, hint: &str) -> String {
+        let mut slug = String::new();
+        for ch in hint.chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+            } else if ch == '_' {
+                slug.push('_');
+            } else if !slug.ends_with('-') {
+                slug.push('-');
+            }
+        }
+        let mut base = slug.trim_matches('-').to_string();
+        if base.len() > 56 {
+            base.truncate(56);
+            base = base.trim_end_matches('-').to_string();
+        }
+        if base.is_empty() {
+            base = "link".to_string();
+        }
+
+        let existing: BTreeSet<&str> = self.groups.iter().map(|g| g.id.trim()).collect();
+        if !existing.contains(base.as_str()) {
+            return base;
+        }
+        for suffix in 2.. {
+            let candidate = format!("{base}-{suffix}");
+            if !existing.contains(candidate.as_str()) {
+                return candidate;
+            }
+        }
+        unreachable!()
     }
 
     /// Validates group uniqueness, endpoint counts, account names, list mappings, and safety limits.
@@ -473,7 +623,7 @@ mod tests {
     #[test]
     fn empty_toml_uses_expected_defaults() {
         let cfg = AppConfig::parse_toml("").unwrap();
-        assert_eq!(cfg.sync.poll_interval_secs, 60);
+        assert_eq!(cfg.sync.poll_interval_secs, 180);
         assert_eq!(cfg.sync.full_sync_interval_hours, 6);
         assert_eq!(cfg.sync.debounce_ms, 1500);
         assert_eq!(cfg.sync.conflict_policy, ConflictPolicy::NewestWins);
@@ -580,7 +730,7 @@ endpoints = [
     }
 
     #[test]
-    fn google_accounts_defaults_when_no_google_entries_exist() {
+    fn google_accounts_empty_when_no_google_entries_exist() {
         let cfg = AppConfig {
             groups: vec![SyncGroupConfig {
                 id: "apple-only".to_string(),
@@ -602,7 +752,7 @@ endpoints = [
             ..Default::default()
         };
         assert!(cfg.validate().is_ok());
-        assert_eq!(cfg.google_accounts(), vec!["default".to_string()]);
+        assert_eq!(cfg.google_accounts(), Vec::<String>::new());
     }
 
     #[test]
@@ -861,5 +1011,255 @@ endpoints = [
         cfg.save_to_path(&path).unwrap();
         let loaded = AppConfig::load_from_path(&path).unwrap();
         assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn empty_config_round_trips_without_default_groups() {
+        let cfg = AppConfig::empty();
+        assert!(cfg.groups.is_empty());
+        assert!(cfg.configured_google_accounts().is_empty());
+        assert!(cfg.google_accounts().is_empty());
+        assert!(!cfg.uses_provider(ProviderKind::Google));
+        assert!(!cfg.uses_provider(ProviderKind::Apple));
+
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        let reparsed = AppConfig::parse_toml(&serialized).unwrap();
+        assert!(reparsed.groups.is_empty());
+        assert_eq!(reparsed, cfg);
+    }
+
+    #[test]
+    fn account_queries_distinguish_configured_and_active_and_apple_only() {
+        let apple_only = AppConfig {
+            groups: vec![SyncGroupConfig {
+                id: "apple-only".to_string(),
+                only_scheduled: false,
+                include_completed: true,
+                endpoints: vec![
+                    GroupEndpoint {
+                        provider: ProviderKind::Apple,
+                        account: None,
+                        list: "A".to_string(),
+                    },
+                    GroupEndpoint {
+                        provider: ProviderKind::Apple,
+                        account: None,
+                        list: "B".to_string(),
+                    },
+                ],
+            }],
+            ..AppConfig::empty()
+        };
+        assert!(apple_only.configured_google_accounts().is_empty());
+        assert_eq!(
+            apple_only.active_google_accounts(None).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(!apple_only.uses_provider(ProviderKind::Google));
+        assert!(apple_only.uses_provider(ProviderKind::Apple));
+
+        let mut mixed = AppConfig::empty();
+        mixed
+            .add_google_account("extra", GoogleAccountConfig::default())
+            .unwrap();
+        mixed
+            .add_group(SyncGroupConfig {
+                id: "personal".to_string(),
+                only_scheduled: false,
+                include_completed: true,
+                endpoints: vec![
+                    GroupEndpoint {
+                        provider: ProviderKind::Google,
+                        account: Some("personal".to_string()),
+                        list: "~default".to_string(),
+                    },
+                    GroupEndpoint {
+                        provider: ProviderKind::Apple,
+                        account: None,
+                        list: "Personal".to_string(),
+                    },
+                ],
+            })
+            .unwrap();
+
+        assert_eq!(
+            mixed.configured_google_accounts(),
+            vec!["extra".to_string(), "personal".to_string()]
+        );
+        assert_eq!(
+            mixed.active_google_accounts(None).unwrap(),
+            vec!["personal".to_string()]
+        );
+        assert_eq!(
+            mixed.active_google_accounts(Some("personal")).unwrap(),
+            vec!["personal".to_string()]
+        );
+        assert!(matches!(
+            mixed.active_google_accounts(Some("missing")),
+            Err(TaskMeshError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn config_mutations_validate_and_suggest_unique_slugs() {
+        let mut cfg = AppConfig::empty();
+
+        assert!(matches!(
+            cfg.add_google_account("Bad Name", GoogleAccountConfig::default()),
+            Err(TaskMeshError::Config(_))
+        ));
+        assert!(cfg.providers.google.accounts.is_empty());
+
+        cfg.add_google_account("personal", GoogleAccountConfig::default())
+            .unwrap();
+        assert!(matches!(
+            cfg.add_google_account("personal", GoogleAccountConfig::default()),
+            Err(TaskMeshError::Config(_))
+        ));
+
+        let group_a = SyncGroupConfig {
+            id: "work".to_string(),
+            only_scheduled: false,
+            include_completed: true,
+            endpoints: vec![
+                GroupEndpoint {
+                    provider: ProviderKind::Google,
+                    account: Some("personal".to_string()),
+                    list: "~default".to_string(),
+                },
+                GroupEndpoint {
+                    provider: ProviderKind::Apple,
+                    account: None,
+                    list: "Work".to_string(),
+                },
+            ],
+        };
+        cfg.add_group(group_a.clone()).unwrap();
+
+        // Removing a referenced account fails and leaves config intact.
+        assert!(matches!(
+            cfg.remove_google_account("personal"),
+            Err(TaskMeshError::Config(_))
+        ));
+        assert!(cfg.providers.google.accounts.contains_key("personal"));
+
+        // Invalid add_group / update_group / remove_group leave cfg unchanged.
+        let snapshot = cfg.clone();
+        let dup_id_group = SyncGroupConfig {
+            id: "work".to_string(),
+            only_scheduled: false,
+            include_completed: true,
+            endpoints: vec![
+                GroupEndpoint {
+                    provider: ProviderKind::Google,
+                    account: Some("other".to_string()),
+                    list: "Other".to_string(),
+                },
+                GroupEndpoint {
+                    provider: ProviderKind::Apple,
+                    account: None,
+                    list: "Other".to_string(),
+                },
+            ],
+        };
+        assert!(cfg.add_group(dup_id_group).is_err());
+        assert_eq!(cfg, snapshot);
+
+        let one_endpoint_group = SyncGroupConfig {
+            id: "solo".to_string(),
+            only_scheduled: false,
+            include_completed: true,
+            endpoints: vec![GroupEndpoint {
+                provider: ProviderKind::Apple,
+                account: None,
+                list: "Solo".to_string(),
+            }],
+        };
+        assert!(cfg.add_group(one_endpoint_group).is_err());
+        assert_eq!(cfg, snapshot);
+
+        let dup_mapping_group = SyncGroupConfig {
+            id: "work-dup".to_string(),
+            only_scheduled: false,
+            include_completed: true,
+            endpoints: vec![
+                GroupEndpoint {
+                    provider: ProviderKind::Google,
+                    account: Some("personal".to_string()),
+                    list: "~default".to_string(),
+                },
+                GroupEndpoint {
+                    provider: ProviderKind::Apple,
+                    account: None,
+                    list: "Work 2".to_string(),
+                },
+            ],
+        };
+        assert!(cfg.add_group(dup_mapping_group).is_err());
+        assert_eq!(cfg, snapshot);
+
+        let invalid_update = SyncGroupConfig {
+            id: "work".to_string(),
+            only_scheduled: true,
+            include_completed: false,
+            endpoints: vec![GroupEndpoint {
+                provider: ProviderKind::Apple,
+                account: None,
+                list: "OnlyOne".to_string(),
+            }],
+        };
+        assert!(cfg.update_group(invalid_update).is_err());
+        assert_eq!(cfg, snapshot);
+
+        assert!(matches!(
+            cfg.update_group(SyncGroupConfig {
+                id: "missing".to_string(),
+                ..group_a.clone()
+            }),
+            Err(TaskMeshError::NotFound(_))
+        ));
+        assert_eq!(cfg, snapshot);
+
+        assert!(matches!(
+            cfg.remove_group("missing"),
+            Err(TaskMeshError::NotFound(_))
+        ));
+        assert_eq!(cfg, snapshot);
+
+        // Slug suggestion and disambiguation.
+        assert_eq!(cfg.suggest_group_id("Личное Work!"), "work-2");
+        cfg.add_group(SyncGroupConfig {
+            id: "work-2".to_string(),
+            only_scheduled: false,
+            include_completed: true,
+            endpoints: vec![
+                GroupEndpoint {
+                    provider: ProviderKind::Google,
+                    account: Some("work".to_string()),
+                    list: "Work".to_string(),
+                },
+                GroupEndpoint {
+                    provider: ProviderKind::Apple,
+                    account: None,
+                    list: "Work 2".to_string(),
+                },
+            ],
+        })
+        .unwrap();
+        assert_eq!(cfg.suggest_group_id("Личное Work!"), "work-3");
+        assert_eq!(cfg.suggest_group_id("Личное"), "link");
+        let long_slug = cfg.suggest_group_id(&"A".repeat(80));
+        assert_eq!(long_slug.len(), 56);
+        assert!(validate_account_name(&long_slug).is_ok());
+
+        // Removing the group unblocks account deletion.
+        let removed = cfg.remove_group("work").unwrap();
+        assert_eq!(removed.id, "work");
+        cfg.remove_google_account("personal").unwrap();
+        assert!(!cfg.providers.google.accounts.contains_key("personal"));
+        assert!(matches!(
+            cfg.remove_google_account("personal"),
+            Err(TaskMeshError::NotFound(_))
+        ));
     }
 }

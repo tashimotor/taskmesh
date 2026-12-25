@@ -1,6 +1,7 @@
 //! [`TaskProvider`] implementation backed by the Google Tasks MCP server.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration as StdDuration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
@@ -13,10 +14,18 @@ use taskmesh_core::model::{
     RemoteList, RemoteTask, TaskSchedule, WeeklySchedule, YearlySchedule,
 };
 use taskmesh_core::provider::{FetchScope, ProviderCapabilities, ProviderKind, TaskProvider};
+use tokio::sync::Mutex;
 
 use crate::mcp::McpClient;
 
 const PAGE_SIZE: u32 = 100;
+const CONTAINER_CACHE_TTL: StdDuration = StdDuration::from_secs(3600);
+
+#[derive(Debug)]
+struct CachedContainers {
+    fetched_at: Instant,
+    lists: Vec<RemoteList>,
+}
 
 /// Returns `true` when `endpoint` targets the restricted `/mcp/v1self` variant without `delete_task`.
 pub fn is_v1self_endpoint(endpoint: &str) -> bool {
@@ -30,6 +39,7 @@ pub struct GoogleTasksMcpProvider {
     provider_id: String,
     client: McpClient,
     is_v1self: bool,
+    container_cache: Mutex<Option<CachedContainers>>,
 }
 
 impl GoogleTasksMcpProvider {
@@ -44,6 +54,7 @@ impl GoogleTasksMcpProvider {
             provider_id,
             client,
             is_v1self,
+            container_cache: Mutex::new(None),
         })
     }
 
@@ -55,7 +66,17 @@ impl GoogleTasksMcpProvider {
             provider_id: format!("google:{DEFAULT_GOOGLE_ACCOUNT}"),
             client,
             is_v1self,
+            container_cache: Mutex::new(None),
         }
+    }
+
+    async fn cached_container(&self, name: &str) -> Option<RemoteList> {
+        let guard = self.container_cache.lock().await;
+        let entry = guard.as_ref()?;
+        if entry.fetched_at.elapsed() >= CONTAINER_CACHE_TTL {
+            return None;
+        }
+        find_container_match(&entry.lists, name)
     }
 
     /// Returns the account profile name associated with this provider.
@@ -225,16 +246,17 @@ impl TaskProvider for GoogleTasksMcpProvider {
             }
         }
 
+        *self.container_cache.lock().await = Some(CachedContainers {
+            fetched_at: Instant::now(),
+            lists: lists.clone(),
+        });
+
         Ok(lists)
     }
 
     async fn ensure_container(&self, name: &str) -> Result<RemoteList> {
-        let lists = self.list_containers().await?;
-        if let Some(found) = lists.iter().find(|list| list.id == name) {
-            return Ok(found.clone());
-        }
-        if let Some(found) = lists.iter().find(|list| list.title == name) {
-            return Ok(found.clone());
+        if let Some(found) = self.cached_container(name).await {
+            return Ok(found);
         }
         if name == DEFAULT_GOOGLE_LIST {
             return Ok(RemoteList {
@@ -242,6 +264,10 @@ impl TaskProvider for GoogleTasksMcpProvider {
                 title: "Default".to_string(),
                 is_default: true,
             });
+        }
+        let lists = self.list_containers().await?;
+        if let Some(found) = find_container_match(&lists, name) {
+            return Ok(found);
         }
         Err(TaskMeshError::NotFound(format!(
             "Google task list '{name}' not found (Google Tasks MCP does not support creating lists)"
@@ -410,6 +436,13 @@ impl TaskProvider for GoogleTasksMcpProvider {
             .await?;
         Ok(())
     }
+}
+
+fn find_container_match(lists: &[RemoteList], name: &str) -> Option<RemoteList> {
+    if let Some(found) = lists.iter().find(|list| list.id == name) {
+        return Some(found.clone());
+    }
+    lists.iter().find(|list| list.title == name).cloned()
 }
 
 fn deduplicate_tasks(tasks: Vec<RemoteTask>) -> Vec<RemoteTask> {

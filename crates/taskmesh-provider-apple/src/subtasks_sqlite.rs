@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -27,6 +28,17 @@ pub struct SubtaskMapResult {
     pub available: bool,
 }
 
+/// Structured status of probing local Apple Reminders SQLite stores for subtask discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubtasksProbeStatus {
+    /// At least one compatible `Data-*.sqlite` store was opened and verified.
+    Available { readable_dbs: usize },
+    /// Access to the Reminders store directory or database file was denied by permissions.
+    PermissionDenied { path: PathBuf, detail: String },
+    /// No compatible Reminders store was readable for a non-permission reason.
+    Unavailable { detail: String },
+}
+
 /// Returns the default Apple Reminders CoreData store directory on macOS.
 pub fn default_reminders_stores_dir() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|dirs| {
@@ -39,23 +51,86 @@ pub fn default_reminders_stores_dir() -> Option<PathBuf> {
     })
 }
 
-/// Checks whether at least one `Data-*.sqlite` store with a compatible `ZREMCDREMINDER` schema is readable.
-pub fn probe_subtasks_available(stores_dir: Option<&Path>) -> bool {
+/// Probes local Apple Reminders SQLite stores and classifies availability, permission denial, or unavailability.
+pub fn probe_subtasks_status(stores_dir: Option<&Path>) -> SubtasksProbeStatus {
     let Some(dir) = stores_dir
         .map(Path::to_path_buf)
         .or_else(default_reminders_stores_dir)
     else {
-        return false;
-    };
-    let Ok(paths) = list_data_sqlite_files(&dir) else {
-        return false;
-    };
-    paths.iter().any(|path| {
-        let Ok(conn) = open_read_only(path) else {
-            return false;
+        return SubtasksProbeStatus::Unavailable {
+            detail: "could not resolve Apple Reminders SQLite stores directory".to_string(),
         };
-        inspect_schema(&conn).is_ok()
-    })
+    };
+
+    let paths = match scan_data_sqlite_files(&dir) {
+        Ok(paths) => paths,
+        Err(DirScanError::PermissionDenied(detail)) => {
+            return SubtasksProbeStatus::PermissionDenied { path: dir, detail };
+        }
+        Err(DirScanError::Unavailable(detail)) => {
+            return SubtasksProbeStatus::Unavailable { detail };
+        }
+    };
+
+    if paths.is_empty() {
+        return SubtasksProbeStatus::Unavailable {
+            detail: format!("no Data-*.sqlite files found in '{}'", dir.display()),
+        };
+    }
+
+    let mut readable_dbs = 0usize;
+    let mut first_permission_denied: Option<(PathBuf, String)> = None;
+    let mut errors = Vec::new();
+
+    for path in paths {
+        let conn = match open_read_only(&path) {
+            Ok(conn) => conn,
+            Err(err) => {
+                let detail = format!("failed to open '{}': {err}", path.display());
+                if is_sqlite_permission_error(&err) && first_permission_denied.is_none() {
+                    first_permission_denied = Some((path, detail.clone()));
+                }
+                errors.push(detail);
+                continue;
+            }
+        };
+
+        match inspect_schema(&conn) {
+            Ok(_) => readable_dbs += 1,
+            Err(err) => {
+                let detail = format!(
+                    "incompatible schema in '{}': {}",
+                    path.display(),
+                    err.message
+                );
+                if err.is_permission && first_permission_denied.is_none() {
+                    first_permission_denied = Some((path, detail.clone()));
+                }
+                errors.push(detail);
+            }
+        }
+    }
+
+    if readable_dbs > 0 {
+        SubtasksProbeStatus::Available { readable_dbs }
+    } else if let Some((path, detail)) = first_permission_denied {
+        SubtasksProbeStatus::PermissionDenied { path, detail }
+    } else {
+        let detail = if errors.is_empty() {
+            "no compatible Apple Reminders SQLite database was readable".to_string()
+        } else {
+            errors.join("; ")
+        };
+        SubtasksProbeStatus::Unavailable { detail }
+    }
+}
+
+/// Checks whether at least one `Data-*.sqlite` store with a compatible `ZREMCDREMINDER` schema is readable.
+pub fn probe_subtasks_available(stores_dir: Option<&Path>) -> bool {
+    matches!(
+        probe_subtasks_status(stores_dir),
+        SubtasksProbeStatus::Available { .. }
+    )
 }
 
 /// Scans `Data-*.sqlite` files in read-only mode to build `child_external_id -> parent_external_id`.
@@ -107,10 +182,11 @@ pub fn load_subtask_parents(
 
         let schema = match inspect_schema(&conn) {
             Ok(schema) => schema,
-            Err(reason) => {
+            Err(err) => {
                 errors.push(format!(
-                    "incompatible schema in '{}': {reason}",
-                    path.display()
+                    "incompatible schema in '{}': {}",
+                    path.display(),
+                    err.message
                 ));
                 continue;
             }
@@ -173,6 +249,68 @@ impl ReminderSchema {
     }
 }
 
+enum DirScanError {
+    PermissionDenied(String),
+    Unavailable(String),
+}
+
+impl DirScanError {
+    fn into_message(self) -> String {
+        match self {
+            Self::PermissionDenied(msg) | Self::Unavailable(msg) => msg,
+        }
+    }
+}
+
+struct InspectSchemaError {
+    message: String,
+    is_permission: bool,
+}
+
+impl InspectSchemaError {
+    fn from_sqlite(err: rusqlite::Error) -> Self {
+        Self {
+            is_permission: is_sqlite_permission_error(&err),
+            message: err.to_string(),
+        }
+    }
+
+    fn incompatible(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            is_permission: false,
+        }
+    }
+}
+
+fn is_sqlite_permission_error(err: &rusqlite::Error) -> bool {
+    if let rusqlite::Error::SqliteFailure(ffi_err, msg) = err {
+        if matches!(
+            ffi_err.code,
+            rusqlite::ErrorCode::PermissionDenied
+                | rusqlite::ErrorCode::CannotOpen
+                | rusqlite::ErrorCode::AuthorizationForStatementDenied
+        ) {
+            return true;
+        }
+        if let Some(text) = msg
+            && is_permission_message(text)
+        {
+            return true;
+        }
+    }
+    is_permission_message(&err.to_string())
+}
+
+fn is_permission_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("authorization denied")
+        || lower.contains("permission denied")
+        || lower.contains("operation not permitted")
+        || lower.contains("eperm")
+        || lower.contains("eacces")
+}
+
 fn open_read_only(path: &Path) -> std::result::Result<Connection, rusqlite::Error> {
     Connection::open_with_flags(
         path,
@@ -180,13 +318,25 @@ fn open_read_only(path: &Path) -> std::result::Result<Connection, rusqlite::Erro
     )
 }
 
-fn list_data_sqlite_files(dir: &Path) -> std::result::Result<Vec<PathBuf>, String> {
-    let entries =
-        fs::read_dir(dir).map_err(|err| format!("failed to read '{}': {err}", dir.display()))?;
+fn scan_data_sqlite_files(dir: &Path) -> std::result::Result<Vec<PathBuf>, DirScanError> {
+    let entries = fs::read_dir(dir).map_err(|err| {
+        let message = format!("failed to read '{}': {err}", dir.display());
+        if err.kind() == io::ErrorKind::PermissionDenied {
+            DirScanError::PermissionDenied(message)
+        } else {
+            DirScanError::Unavailable(message)
+        }
+    })?;
     let mut paths = Vec::new();
     for entry in entries {
-        let entry =
-            entry.map_err(|err| format!("failed to read entry in '{}': {err}", dir.display()))?;
+        let entry = entry.map_err(|err| {
+            let message = format!("failed to read entry in '{}': {err}", dir.display());
+            if err.kind() == io::ErrorKind::PermissionDenied {
+                DirScanError::PermissionDenied(message)
+            } else {
+                DirScanError::Unavailable(message)
+            }
+        })?;
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -202,21 +352,27 @@ fn list_data_sqlite_files(dir: &Path) -> std::result::Result<Vec<PathBuf>, Strin
     Ok(paths)
 }
 
-fn inspect_schema(conn: &Connection) -> std::result::Result<ReminderSchema, String> {
+fn list_data_sqlite_files(dir: &Path) -> std::result::Result<Vec<PathBuf>, String> {
+    scan_data_sqlite_files(dir).map_err(DirScanError::into_message)
+}
+
+fn inspect_schema(conn: &Connection) -> std::result::Result<ReminderSchema, InspectSchemaError> {
     let mut stmt = conn
         .prepare("PRAGMA table_info(ZREMCDREMINDER)")
-        .map_err(|err| err.to_string())?;
+        .map_err(InspectSchemaError::from_sqlite)?;
     let columns: HashSet<String> = stmt
         .query_map([], |row| row.get::<_, String>(1))
-        .map_err(|err| err.to_string())?
+        .map_err(InspectSchemaError::from_sqlite)?
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|err| err.to_string())?
+        .map_err(InspectSchemaError::from_sqlite)?
         .into_iter()
         .map(|name| name.to_ascii_uppercase())
         .collect();
 
     if columns.is_empty() {
-        return Err("table ZREMCDREMINDER not found".to_string());
+        return Err(InspectSchemaError::incompatible(
+            "table ZREMCDREMINDER not found",
+        ));
     }
 
     let id_columns: Vec<&'static str> = ID_COLUMN_PRIORITY
@@ -224,17 +380,18 @@ fn inspect_schema(conn: &Connection) -> std::result::Result<ReminderSchema, Stri
         .filter(|col| columns.contains(*col))
         .collect();
     if id_columns.is_empty() {
-        return Err("no external identifier column found in ZREMCDREMINDER".to_string());
+        return Err(InspectSchemaError::incompatible(
+            "no external identifier column found in ZREMCDREMINDER",
+        ));
     }
 
     let has_pk = columns.contains("Z_PK");
     let has_parent_fk = columns.contains("ZPARENTREMINDER") && has_pk;
     let has_ck_parent_id = columns.contains("ZCKPARENTREMINDERIDENTIFIER");
     if !has_parent_fk && !has_ck_parent_id {
-        return Err(
-            "neither ZPARENTREMINDER (with Z_PK) nor ZCKPARENTREMINDERIDENTIFIER exists"
-                .to_string(),
-        );
+        return Err(InspectSchemaError::incompatible(
+            "neither ZPARENTREMINDER (with Z_PK) nor ZCKPARENTREMINDERIDENTIFIER exists",
+        ));
     }
 
     Ok(ReminderSchema {
