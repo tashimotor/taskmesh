@@ -252,10 +252,16 @@ pub fn schedules_due_equivalent(
 pub fn should_preserve_existing_alarm(
     snooze_mode: SnoozeSyncMode,
     due_changed: bool,
+    completed: bool,
+    suppress_alarm: bool,
     alarm_abs: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> bool {
-    snooze_mode == SnoozeSyncMode::LocalOnly && !due_changed && alarm_abs.is_some_and(|dt| dt > now)
+    snooze_mode == SnoozeSyncMode::LocalOnly
+        && !due_changed
+        && !completed
+        && !suppress_alarm
+        && alarm_abs.is_some_and(|dt| dt > now)
 }
 
 /// Computes the absolute alarm timestamp to attach to a reminder, if any.
@@ -651,7 +657,7 @@ mod macos {
 
     use block2::RcBlock;
     use chrono::{DateTime, Utc};
-    use objc2::rc::Retained;
+    use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::Bool;
     use objc2_event_kit::{
         EKAlarm, EKAuthorizationStatus, EKCalendar, EKEntityType, EKEventStore, EKReminder,
@@ -742,8 +748,13 @@ mod macos {
             .spawn(move || {
                 let mut store: Option<Retained<EKEventStore>> = None;
                 while let Ok(request) = rx.recv() {
-                    handle_request(&mut store, snooze_sync_mode, &echo_window, request);
+                    autoreleasepool(|_| {
+                        handle_request(&mut store, snooze_sync_mode, &echo_window, request);
+                    });
                 }
+                autoreleasepool(|_| {
+                    drop(store);
+                });
             })
             .map_err(|err| provider_error(format!("failed to spawn EventKit worker: {err}")))?;
         Ok(tx)
@@ -1224,7 +1235,14 @@ mod macos {
         let mut preserved_any = false;
         for alarm in existing_alarms {
             let abs_dt = unsafe { alarm.absoluteDate() }.and_then(|d| nsdate_to_datetime(&d));
-            if should_preserve_existing_alarm(snooze_sync_mode, due_changed, abs_dt, now) {
+            if should_preserve_existing_alarm(
+                snooze_sync_mode,
+                due_changed,
+                task.completed,
+                suppress_alarm,
+                abs_dt,
+                now,
+            ) {
                 preserved_any = true;
             } else {
                 unsafe { reminder.removeAlarm(&alarm) };
@@ -1261,6 +1279,11 @@ mod macos {
         })?;
 
         unsafe { reminder.setCompleted(completed) };
+        if completed {
+            for alarm in collect_alarms(&reminder) {
+                unsafe { reminder.removeAlarm(&alarm) };
+            }
+        }
         save_reminder(store, &reminder, echo_window)?;
         let raw = extract_raw_reminder(&reminder, &fallback_list_id);
         Ok(raw_to_remote_task(raw, snooze_sync_mode, local_tz))
@@ -1741,7 +1764,7 @@ mod tests {
     }
 
     #[test]
-    fn should_preserve_existing_alarm_respects_mode_due_change_and_time() {
+    fn should_preserve_existing_alarm_respects_mode_due_change_completion_and_time() {
         let now = utc(2026, 12, 25, 10, 0, 0);
         let future = Some(utc(2026, 12, 25, 11, 0, 0));
         let past = Some(utc(2026, 12, 25, 9, 0, 0));
@@ -1749,11 +1772,31 @@ mod tests {
         assert!(should_preserve_existing_alarm(
             SnoozeSyncMode::LocalOnly,
             false,
+            false,
+            false,
             future,
             now
         ));
         assert!(!should_preserve_existing_alarm(
             SnoozeSyncMode::LocalOnly,
+            false,
+            true,
+            false,
+            future,
+            now
+        ));
+        assert!(!should_preserve_existing_alarm(
+            SnoozeSyncMode::LocalOnly,
+            false,
+            false,
+            true,
+            future,
+            now
+        ));
+        assert!(!should_preserve_existing_alarm(
+            SnoozeSyncMode::LocalOnly,
+            false,
+            false,
             false,
             past,
             now
@@ -1761,17 +1804,23 @@ mod tests {
         assert!(!should_preserve_existing_alarm(
             SnoozeSyncMode::LocalOnly,
             true,
+            false,
+            false,
             future,
             now
         ));
         assert!(!should_preserve_existing_alarm(
             SnoozeSyncMode::Reschedule,
             false,
+            false,
+            false,
             future,
             now
         ));
         assert!(!should_preserve_existing_alarm(
             SnoozeSyncMode::LocalOnly,
+            false,
+            false,
             false,
             None,
             now
