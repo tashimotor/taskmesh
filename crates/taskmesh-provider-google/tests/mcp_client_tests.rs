@@ -1302,3 +1302,59 @@ async fn authorize_interactive_completes_pkce_exchange_and_persists_token() {
     let saved = store.load_token("work").unwrap().unwrap();
     assert_eq!(saved.access_token, "issued-access");
 }
+
+#[tokio::test]
+async fn http_429_surfaces_sanitized_json_error_detail_and_redacts_token() {
+    let store = Arc::new(MemoryTokenStore::new());
+    store
+        .save_token(
+            "default",
+            &sample_token("secret-tok-xyz", Some("ref-1"), 3600),
+        )
+        .unwrap();
+
+    let server = MockServer::spawn(move |_req| {
+        MockResponse::json(
+            429,
+            json!({
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": "Quota exceeded for quota metric 'Requests' (token secret-tok-xyz)"
+                }
+            }),
+        )
+    });
+
+    let tm = make_token_manager(
+        "default",
+        store,
+        server.url("/token"),
+        sample_creds("default"),
+    );
+    let client = McpClientBuilder::new(server.url("/mcp/v1"), tm)
+        .max_retries(0)
+        .retry_base_delay(Duration::from_millis(1))
+        .build()
+        .unwrap();
+
+    let err = client.initialize().await.unwrap_err();
+    match err {
+        TaskMeshError::Http { status, message } => {
+            assert_eq!(status, Some(429));
+            assert!(
+                message.contains("Quota exceeded"),
+                "missing error detail in: {message}"
+            );
+            assert!(
+                message.contains("RESOURCE_EXHAUSTED"),
+                "missing error status in: {message}"
+            );
+            assert!(
+                !message.contains("secret-tok-xyz"),
+                "access token leaked in: {message}"
+            );
+        }
+        other => panic!("expected Http 429 error, got {other:?}"),
+    }
+}

@@ -425,9 +425,14 @@ impl McpClient {
                     attempt += 1;
                     continue;
                 }
+                let body_text = resp.text().await.unwrap_or_default();
+                let message = match extract_http_error_detail(&body_text, &access_token) {
+                    Some(detail) => format!("MCP request failed with HTTP {status}: {detail}"),
+                    None => format!("MCP request failed with HTTP {status}"),
+                };
                 return Err(TaskMeshError::Http {
                     status: Some(status),
-                    message: format!("MCP request failed with HTTP {status}"),
+                    message,
                 });
             }
 
@@ -686,6 +691,50 @@ fn collect_content_text(result: &Value) -> String {
         parts.push(structured.to_string());
     }
     parts.join("\n")
+}
+
+const MAX_HTTP_ERROR_DETAIL_CHARS: usize = 300;
+
+fn extract_http_error_detail(body: &str, access_token: &str) -> Option<String> {
+    let raw = if let Ok(val) = serde_json::from_str::<Value>(body)
+        && let Some(err) = val.get("error")
+    {
+        let status = err
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let message = err
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (status, message) {
+            (Some(st), Some(msg)) => format!("{st}: {msg}"),
+            (None, Some(msg)) => msg.to_string(),
+            (Some(st), None) => st.to_string(),
+            (None, None) => return None,
+        }
+    } else {
+        body.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+
+    let redacted = if access_token.is_empty() {
+        raw
+    } else {
+        raw.replace(access_token, "[REDACTED]")
+    };
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let normalized = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated: String = normalized
+        .chars()
+        .take(MAX_HTTP_ERROR_DETAIL_CHARS)
+        .collect();
+    Some(truncated)
 }
 
 fn is_elicitation_text(text: &str) -> bool {

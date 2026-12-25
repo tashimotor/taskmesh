@@ -24,6 +24,8 @@ use tracing::{debug, error, info, warn};
 pub const WAKE_MAX_ATTEMPTS: usize = 5;
 const WAKE_RETRY_BASE_SECS: u64 = 2;
 const WAKE_RETRY_MAX_SECS: u64 = 60;
+const RATE_LIMIT_MIN_BASE_SECS: u64 = 60;
+const RATE_LIMIT_MAX_SECS: u64 = 1800;
 const MIN_ECHO_WINDOW_MS: u64 = 2000;
 const ECHO_WINDOW_SLACK_MS: u64 = 500;
 
@@ -92,6 +94,28 @@ pub fn retry_backoff_delay(attempt: usize) -> Duration {
     Duration::from_secs(secs)
 }
 
+/// Returns `true` when `err` represents an HTTP `429` rate-limit or quota exhaustion response.
+pub fn is_rate_limit_error(err: &TaskMeshError) -> bool {
+    matches!(
+        err,
+        TaskMeshError::Http {
+            status: Some(429),
+            ..
+        }
+    )
+}
+
+/// Returns the exponential cooldown after `consecutive_429s` rate-limit responses, capped at 30 minutes.
+pub fn rate_limit_backoff_delay(poll_interval: Duration, consecutive_429s: u32) -> Duration {
+    if consecutive_429s == 0 {
+        return Duration::ZERO;
+    }
+    let base = poll_interval.max(Duration::from_secs(RATE_LIMIT_MIN_BASE_SECS));
+    let shift = consecutive_429s.saturating_sub(1).min(5);
+    base.saturating_mul(1u32 << shift)
+        .min(Duration::from_secs(RATE_LIMIT_MAX_SECS))
+}
+
 /// Returns `true` when `err` represents a transient network, timeout, rate-limit, or server failure.
 pub fn is_retryable_sync_error(err: &TaskMeshError) -> bool {
     match err {
@@ -144,6 +168,8 @@ pub async fn run(
     });
 
     let mut apple_debounce_deadline: Option<Instant> = None;
+    let mut consecutive_rate_limits: u32 = 0;
+    let mut rate_limit_until: Option<Instant> = None;
 
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
@@ -164,10 +190,28 @@ pub async fn run(
                 break;
             }
             _ = poll_timer.tick() => {
-                let _ = run_sync_once(&engine, TriggerKind::Poll, false).await;
+                let res = run_sync_once(&engine, TriggerKind::Poll, false).await;
+                record_sync_rate_limit(
+                    res,
+                    poll_duration,
+                    &mut consecutive_rate_limits,
+                    &mut rate_limit_until,
+                    &mut poll_timer,
+                );
             }
             () = wait_optional_interval(&mut full_timer) => {
-                let _ = run_sync_once(&engine, TriggerKind::FullReconcile, true).await;
+                if rate_limit_until.is_some_and(|until| Instant::now() < until) {
+                    debug!("skipping full reconcile while Google Tasks MCP rate-limit backoff is active");
+                    continue;
+                }
+                let res = run_sync_once(&engine, TriggerKind::FullReconcile, true).await;
+                record_sync_rate_limit(
+                    res,
+                    poll_duration,
+                    &mut consecutive_rate_limits,
+                    &mut rate_limit_until,
+                    &mut poll_timer,
+                );
             }
             () = wait_optional_deadline(apple_debounce_deadline) => {
                 apple_debounce_deadline = None;
@@ -176,8 +220,17 @@ pub async fn run(
                         echo_window_ms = echo_window.as_millis() as u64,
                         "suppressing AppleChanged trigger inside write echo window"
                     );
+                } else if rate_limit_until.is_some_and(|until| Instant::now() < until) {
+                    debug!("skipping AppleChanged sync while Google Tasks MCP rate-limit backoff is active");
                 } else {
-                    let _ = run_sync_once(&engine, TriggerKind::AppleChanged, false).await;
+                    let res = run_sync_once(&engine, TriggerKind::AppleChanged, false).await;
+                    record_sync_rate_limit(
+                        res,
+                        poll_duration,
+                        &mut consecutive_rate_limits,
+                        &mut rate_limit_until,
+                        &mut poll_timer,
+                    );
                 }
             }
             maybe_trigger = trigger_rx.recv(), if triggers_open => {
@@ -191,9 +244,20 @@ pub async fn run(
                     }
                     Some(DaemonTrigger::SystemWake) => {
                         info!("system wake detected; running incremental sync with retry backoff");
-                        if !run_wake_sync(&engine, &mut shutdown).await {
-                            info!("shutdown signal received during wake retry backoff; stopping daemon");
-                            break;
+                        match run_wake_sync(&engine, &mut shutdown).await {
+                            WakeSyncOutcome::Shutdown => {
+                                info!("shutdown signal received during wake retry backoff; stopping daemon");
+                                break;
+                            }
+                            WakeSyncOutcome::Finished(res) => {
+                                record_sync_rate_limit(
+                                    res,
+                                    poll_duration,
+                                    &mut consecutive_rate_limits,
+                                    &mut rate_limit_until,
+                                    &mut poll_timer,
+                                );
+                            }
                         }
                     }
                     None => {
@@ -210,6 +274,39 @@ pub async fn run(
     }
     info!("TaskMesh daemon stopped");
     Ok(())
+}
+
+enum WakeSyncOutcome {
+    Finished(std::result::Result<(), TaskMeshError>),
+    Shutdown,
+}
+
+fn record_sync_rate_limit(
+    result: std::result::Result<(), TaskMeshError>,
+    poll_duration: Duration,
+    consecutive_rate_limits: &mut u32,
+    rate_limit_until: &mut Option<Instant>,
+    poll_timer: &mut tokio::time::Interval,
+) {
+    match result {
+        Ok(()) => {
+            *consecutive_rate_limits = 0;
+            *rate_limit_until = None;
+        }
+        Err(err) if is_rate_limit_error(&err) => {
+            *consecutive_rate_limits = consecutive_rate_limits.saturating_add(1);
+            let cooldown = rate_limit_backoff_delay(poll_duration, *consecutive_rate_limits);
+            *rate_limit_until = Some(Instant::now() + cooldown);
+            *poll_timer = interval_at(Instant::now() + cooldown, poll_duration);
+            poll_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            warn!(
+                consecutive_rate_limits = *consecutive_rate_limits,
+                cooldown_secs = cooldown.as_secs(),
+                "Google Tasks MCP rate limit hit; backing off periodic polling"
+            );
+        }
+        Err(_) => {}
+    }
 }
 
 async fn run_sync_once(
@@ -239,14 +336,21 @@ async fn run_sync_once(
 
 /// Runs a wake-triggered sync with bounded exponential backoff.
 ///
-/// Returns `false` when shutdown interrupts the retry delay.
-async fn run_wake_sync<F>(engine: &SyncEngine, shutdown: &mut std::pin::Pin<&mut F>) -> bool
+/// Stops retrying immediately on HTTP 429 so the caller can enter rate-limit cooldown.
+async fn run_wake_sync<F>(
+    engine: &SyncEngine,
+    shutdown: &mut std::pin::Pin<&mut F>,
+) -> WakeSyncOutcome
 where
     F: std::future::Future<Output = ()>,
 {
+    let mut last_err = None;
     for attempt in 0..WAKE_MAX_ATTEMPTS {
         match run_sync_once(engine, TriggerKind::SystemWake, false).await {
-            Ok(()) => return true,
+            Ok(()) => return WakeSyncOutcome::Finished(Ok(())),
+            Err(err) if is_rate_limit_error(&err) => {
+                return WakeSyncOutcome::Finished(Err(err));
+            }
             Err(err) if is_retryable_sync_error(&err) && attempt + 1 < WAKE_MAX_ATTEMPTS => {
                 let delay = retry_backoff_delay(attempt);
                 warn!(
@@ -255,15 +359,19 @@ where
                     delay_secs = delay.as_secs(),
                     "transient error during wake sync; scheduling retry"
                 );
+                last_err = Some(err);
                 tokio::select! {
-                    () = shutdown.as_mut() => return false,
+                    () = shutdown.as_mut() => return WakeSyncOutcome::Shutdown,
                     () = tokio::time::sleep(delay) => {}
                 }
             }
-            Err(_) => return true,
+            Err(err) => return WakeSyncOutcome::Finished(Err(err)),
         }
     }
-    true
+    match last_err {
+        Some(err) => WakeSyncOutcome::Finished(Err(err)),
+        None => WakeSyncOutcome::Finished(Ok(())),
+    }
 }
 
 fn log_sync_report(report: &SyncReport) {
@@ -391,5 +499,38 @@ mod tests {
             provider: "apple".to_string(),
             message: "permission denied".to_string(),
         }));
+    }
+
+    #[test]
+    fn rate_limit_error_and_backoff_delay_behave_as_expected() {
+        assert!(is_rate_limit_error(&TaskMeshError::Http {
+            status: Some(429),
+            message: "quota exceeded".to_string(),
+        }));
+        assert!(!is_rate_limit_error(&TaskMeshError::Http {
+            status: Some(503),
+            message: "unavailable".to_string(),
+        }));
+        assert!(!is_rate_limit_error(&TaskMeshError::Http {
+            status: None,
+            message: "network".to_string(),
+        }));
+
+        let poll = Duration::from_secs(60);
+        assert_eq!(rate_limit_backoff_delay(poll, 0), Duration::ZERO);
+        assert_eq!(rate_limit_backoff_delay(poll, 1), Duration::from_secs(60));
+        assert_eq!(rate_limit_backoff_delay(poll, 2), Duration::from_secs(120));
+        assert_eq!(rate_limit_backoff_delay(poll, 3), Duration::from_secs(240));
+        assert_eq!(rate_limit_backoff_delay(poll, 4), Duration::from_secs(480));
+        assert_eq!(rate_limit_backoff_delay(poll, 5), Duration::from_secs(960));
+        assert_eq!(rate_limit_backoff_delay(poll, 6), Duration::from_secs(1800));
+        assert_eq!(
+            rate_limit_backoff_delay(poll, 99),
+            Duration::from_secs(1800)
+        );
+        assert_eq!(
+            rate_limit_backoff_delay(Duration::from_secs(10), 1),
+            Duration::from_secs(60)
+        );
     }
 }

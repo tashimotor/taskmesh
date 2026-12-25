@@ -2390,3 +2390,185 @@ async fn dry_run_skips_missing_previously_bound_container_by_title() {
         "unexpected TaskCreated event for missing container: {events:?}"
     );
 }
+
+#[tokio::test]
+async fn incremental_sync_skips_get_task_for_unchanged_completed_tasks() {
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+
+    for idx in 1..=5 {
+        let mut t = make_remote("~default", &format!("g-done-{idx}"), &format!("Done {idx}"));
+        t.completed = true;
+        t.completed_at = Some(ts(1_800_000_000 + idx));
+        google.insert_task(t);
+    }
+    google.insert_task(make_remote("~default", "g-open", "Open task"));
+
+    let r1 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r1.created, 6);
+
+    let mut visible = HashSet::new();
+    visible.insert(("~default".to_string(), "g-open".to_string()));
+    google.set_incremental_visible(Some(visible));
+    google.clear_calls();
+
+    let r2 = engine.sync(default_opts()).await.unwrap();
+    let get_task_calls = google
+        .take_calls()
+        .into_iter()
+        .filter(|c| matches!(c, ProviderCall::GetTask { .. }))
+        .count();
+
+    assert_eq!(get_task_calls, 0);
+    assert_eq!(r2.created, 0);
+    assert_eq!(r2.updated, 0);
+    assert_eq!(r2.deleted, 0);
+    assert_eq!(google.tasks_in_list("~default").len(), 6);
+    assert_eq!(apple.tasks_in_list("list-apple").len(), 6);
+}
+
+#[tokio::test]
+async fn incremental_sync_fetches_completed_task_on_demand_when_other_endpoint_reopens_or_deletes()
+{
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+
+    for idx in 1..=4 {
+        let mut t = make_remote("~default", &format!("g-done-{idx}"), &format!("Done {idx}"));
+        t.completed = true;
+        t.completed_at = Some(ts(1_800_000_100 + idx));
+        google.insert_task(t);
+    }
+
+    let r1 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r1.created, 4);
+
+    let apple_tasks = apple.tasks_in_list("list-apple");
+    let a1 = apple_tasks
+        .iter()
+        .find(|t| t.title == "Done 1")
+        .unwrap()
+        .remote_id
+        .clone();
+    let a2 = apple_tasks
+        .iter()
+        .find(|t| t.title == "Done 2")
+        .unwrap()
+        .remote_id
+        .clone();
+    let a4 = apple_tasks
+        .iter()
+        .find(|t| t.title == "Done 4")
+        .unwrap()
+        .remote_id
+        .clone();
+
+    // Reopen task 1, tombstone task 2, leave task 3 unchanged, and physically remove task 4.
+    apple.mutate_task("list-apple", &a1, |t| {
+        t.completed = false;
+        t.completed_at = None;
+    });
+    apple.mutate_task("list-apple", &a2, |t| {
+        t.deleted = true;
+    });
+    apple.remove_task("list-apple", &a4);
+
+    google.set_incremental_visible(Some(HashSet::new()));
+    google.set_not_found_on_missing_get(true);
+    google.clear_calls();
+    apple.clear_calls();
+
+    let r2 = engine.sync(default_opts()).await.unwrap();
+    let google_get_ids: Vec<String> = google
+        .take_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            ProviderCall::GetTask { task_id, .. } => Some(task_id),
+            _ => None,
+        })
+        .collect();
+    let apple_get_count = apple
+        .take_calls()
+        .into_iter()
+        .filter(|c| matches!(c, ProviderCall::GetTask { .. }))
+        .count();
+
+    assert_eq!(
+        google_get_ids.len(),
+        2,
+        "unexpected Google GetTask calls: {google_get_ids:?}"
+    );
+    assert!(google_get_ids.contains(&"g-done-1".to_string()));
+    assert!(google_get_ids.contains(&"g-done-2".to_string()));
+    assert!(!google_get_ids.contains(&"g-done-3".to_string()));
+    assert!(!google_get_ids.contains(&"g-done-4".to_string()));
+    assert_eq!(apple_get_count, 0);
+    assert_eq!(r2.reopened, 1);
+    assert_eq!(r2.deleted, 1);
+
+    let g_tasks = google.tasks_in_list("~default");
+    assert_eq!(g_tasks.len(), 3);
+    assert!(
+        !g_tasks
+            .iter()
+            .find(|t| t.remote_id == "g-done-1")
+            .unwrap()
+            .completed
+    );
+    assert!(
+        g_tasks
+            .iter()
+            .find(|t| t.remote_id == "g-done-3")
+            .unwrap()
+            .completed
+    );
+    assert!(
+        g_tasks
+            .iter()
+            .find(|t| t.remote_id == "g-done-4")
+            .unwrap()
+            .completed
+    );
+
+    // Full sync catches the physically removed completed task.
+    let r3 = engine
+        .sync(SyncOptions {
+            force_full: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(r3.deleted, 1);
+
+    let g_final = google.tasks_in_list("~default");
+    assert_eq!(g_final.len(), 2);
+    assert!(
+        !g_final
+            .iter()
+            .find(|t| t.remote_id == "g-done-1")
+            .unwrap()
+            .completed
+    );
+    assert!(
+        g_final
+            .iter()
+            .find(|t| t.remote_id == "g-done-3")
+            .unwrap()
+            .completed
+    );
+    let a_final = apple.tasks_in_list("list-apple");
+    assert_eq!(a_final.len(), 2);
+    assert!(
+        a_final
+            .iter()
+            .find(|t| t.title == "Done 3")
+            .unwrap()
+            .completed
+    );
+}

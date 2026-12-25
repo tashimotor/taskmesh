@@ -542,6 +542,7 @@ impl SyncEngine {
             let mut present: Vec<PresentEndpoint> = Vec::new();
             let mut deleted: Vec<DeletedEndpoint> = Vec::new();
             let mut unbound: Vec<usize> = Vec::new();
+            let mut deferred_completed: Vec<(usize, ProviderBinding)> = Vec::new();
             let mut unavailable_count = 0usize;
 
             for ep in &endpoints {
@@ -581,7 +582,12 @@ impl SyncEngine {
                                 *modified_at,
                             ));
                         }
-                        None => {}
+                        None => {
+                            // Keep completed parent IDs available so open subtasks can still link to them.
+                            target_remote_ids
+                                .insert((ep.index, canonical_id.clone()), b.remote_task_id.clone());
+                            deferred_completed.push((ep.index, b.clone()));
+                        }
                     },
                     None if !ep.list_exists
                         && task_bindings.is_some_and(|m| {
@@ -593,6 +599,47 @@ impl SyncEngine {
                     }
                     None => {
                         unbound.push(ep.index);
+                    }
+                }
+            }
+
+            if !deferred_completed.is_empty()
+                && (!deleted.is_empty() || present.iter().any(|p| p.changed))
+            {
+                for (ep_idx, b) in deferred_completed {
+                    let ep = &endpoints[ep_idx];
+                    match lookup_remote_task(ep.provider.as_ref(), &ep.list_id, &b.remote_task_id)
+                        .await?
+                    {
+                        RemoteOutcome::Present(rt) => {
+                            target_remote_ids
+                                .insert((ep.index, canonical_id.clone()), rt.remote_id.clone());
+                            let resolved_parent = resolve_parent_id(
+                                ep,
+                                rt.remote_parent_id.as_deref(),
+                                &remote_to_canonical,
+                            );
+                            let observed_hash =
+                                observed_projection_hash(&rt, resolved_parent.as_deref(), ep);
+                            let changed = b.content_hash.as_deref() != Some(observed_hash.as_str());
+                            present.push(PresentEndpoint {
+                                ep_idx: ep.index,
+                                remote: *rt,
+                                resolved_parent,
+                                observed_hash,
+                                changed,
+                                prev_binding_hash: b.content_hash.clone(),
+                                prev_binding_modified_at: b.remote_modified_at,
+                                force_binding_upsert: b.last_synced_at.is_none(),
+                            });
+                        }
+                        RemoteOutcome::Deleted { modified_at } => {
+                            deleted.push((
+                                ep.index,
+                                (b.provider_id.clone(), b.list_id.clone()),
+                                modified_at,
+                            ));
+                        }
                     }
                 }
             }
@@ -928,13 +975,15 @@ impl SyncEngine {
                 }
 
                 // Collect missing bound task IDs in deterministic order before issuing lookups.
+                // During incremental runs, skip already-completed canonical tasks here and look
+                // them up on demand in Pass 3 only when another endpoint changed or deleted them.
                 let ep_key = (provider_id.clone(), list_id.clone());
                 let mut missing_remote_ids = BTreeSet::new();
                 for (canonical_id, by_endpoint) in bindings_by_canonical {
-                    let is_active = canonical_map
+                    let should_probe = canonical_map
                         .get(canonical_id)
-                        .is_some_and(|t| t.deleted_at.is_none());
-                    if !is_active {
+                        .is_some_and(|t| t.deleted_at.is_none() && (is_full || !t.completed));
+                    if !should_probe {
                         continue;
                     }
                     if let Some(binding) = by_endpoint.get(&ep_key)
@@ -948,26 +997,9 @@ impl SyncEngine {
                     if is_full {
                         observed.insert(remote_id, RemoteOutcome::Deleted { modified_at: None });
                     } else {
-                        match provider.get_task(&list_id, &remote_id).await {
-                            Ok(Some(task)) if task.deleted => {
-                                observed.insert(
-                                    remote_id,
-                                    RemoteOutcome::Deleted {
-                                        modified_at: task.modified_at,
-                                    },
-                                );
-                            }
-                            Ok(Some(task)) => {
-                                observed.insert(remote_id, RemoteOutcome::Present(Box::new(task)));
-                            }
-                            Ok(None) | Err(TaskMeshError::NotFound(_)) => {
-                                observed.insert(
-                                    remote_id,
-                                    RemoteOutcome::Deleted { modified_at: None },
-                                );
-                            }
-                            Err(err) => return Err(err),
-                        }
+                        let outcome =
+                            lookup_remote_task(provider.as_ref(), &list_id, &remote_id).await?;
+                        observed.insert(remote_id, outcome);
                     }
                 }
             }
@@ -1457,6 +1489,23 @@ enum ProjectedSchedule<'a> {
         time: String,
         timezone: &'a str,
     },
+}
+
+async fn lookup_remote_task(
+    provider: &dyn TaskProvider,
+    list_id: &str,
+    remote_id: &str,
+) -> Result<RemoteOutcome> {
+    match provider.get_task(list_id, remote_id).await {
+        Ok(Some(task)) if task.deleted => Ok(RemoteOutcome::Deleted {
+            modified_at: task.modified_at,
+        }),
+        Ok(Some(task)) => Ok(RemoteOutcome::Present(Box::new(task))),
+        Ok(None) | Err(TaskMeshError::NotFound(_)) => {
+            Ok(RemoteOutcome::Deleted { modified_at: None })
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn resolve_container(
