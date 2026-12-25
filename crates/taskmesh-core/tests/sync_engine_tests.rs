@@ -1,0 +1,1738 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use taskmesh_core::config::{
+    AppConfig, ConflictPolicy, DeletePolicy, GroupEndpoint, SyncConfig, SyncGroupConfig,
+};
+use taskmesh_core::engine::{SyncEngine, SyncOptions};
+use taskmesh_core::error::{Result, TaskMeshError};
+use taskmesh_core::model::{
+    CanonicalTask, DailySchedule, RecurrenceRule, RemoteList, RemoteTask, SyncEvent, TaskSchedule,
+    TriggerKind,
+};
+use taskmesh_core::provider::{FetchScope, ProviderCapabilities, ProviderKind, TaskProvider};
+use taskmesh_core::store::StateStore;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProviderCall {
+    ListContainers,
+    EnsureContainer {
+        name: String,
+    },
+    FetchTasks {
+        list_id: String,
+        is_full: bool,
+        completed_since: Option<DateTime<Utc>>,
+    },
+    GetTask {
+        list_id: String,
+        task_id: String,
+    },
+    CreateTask {
+        list_id: String,
+        title: String,
+        remote_parent_id: Option<String>,
+        suppress_alarm: bool,
+        remote_id: String,
+    },
+    UpdateTask {
+        list_id: String,
+        remote_task_id: String,
+        title: String,
+        remote_parent_id: Option<String>,
+        suppress_alarm: bool,
+    },
+    SetCompleted {
+        list_id: String,
+        remote_task_id: String,
+        completed: bool,
+    },
+    DeleteTask {
+        list_id: String,
+        remote_task_id: String,
+    },
+}
+
+struct MockState {
+    lists: Vec<RemoteList>,
+    tasks: HashMap<(String, String), RemoteTask>,
+    /// Optional override for `fetch_tasks(Incremental)` to simulate providers omitting unchanged/completed tasks.
+    incremental_visible: Option<HashSet<(String, String)>>,
+    calls: Vec<ProviderCall>,
+    next_id: usize,
+    id_prefix: String,
+    elicitation_on_delete: bool,
+    not_found_on_missing_get: bool,
+}
+
+#[derive(Clone)]
+struct MockProvider {
+    id: String,
+    kind: ProviderKind,
+    caps: ProviderCapabilities,
+    state: Arc<Mutex<MockState>>,
+}
+
+impl MockProvider {
+    fn new(id: &str, kind: ProviderKind, caps: ProviderCapabilities, prefix: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            kind,
+            caps,
+            state: Arc::new(Mutex::new(MockState {
+                lists: Vec::new(),
+                tasks: HashMap::new(),
+                incremental_visible: None,
+                calls: Vec::new(),
+                next_id: 1,
+                id_prefix: prefix.to_string(),
+                elicitation_on_delete: false,
+                not_found_on_missing_get: false,
+            })),
+        }
+    }
+
+    fn add_list(&self, id: &str, title: &str, is_default: bool) {
+        let mut s = self.state.lock().unwrap();
+        s.lists.push(RemoteList {
+            id: id.to_string(),
+            title: title.to_string(),
+            is_default,
+        });
+    }
+
+    fn insert_task(&self, task: RemoteTask) {
+        let mut s = self.state.lock().unwrap();
+        s.tasks
+            .insert((task.list_id.clone(), task.remote_id.clone()), task);
+    }
+
+    fn get_stored_task(&self, list_id: &str, remote_id: &str) -> Option<RemoteTask> {
+        let s = self.state.lock().unwrap();
+        s.tasks
+            .get(&(list_id.to_string(), remote_id.to_string()))
+            .cloned()
+    }
+
+    fn tasks_in_list(&self, list_id: &str) -> Vec<RemoteTask> {
+        let s = self.state.lock().unwrap();
+        let mut out: Vec<_> = s
+            .tasks
+            .values()
+            .filter(|t| t.list_id == list_id && !t.deleted)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.remote_id.cmp(&b.remote_id));
+        out
+    }
+
+    fn mutate_task<F>(&self, list_id: &str, remote_id: &str, f: F)
+    where
+        F: FnOnce(&mut RemoteTask),
+    {
+        let mut s = self.state.lock().unwrap();
+        let task = s
+            .tasks
+            .get_mut(&(list_id.to_string(), remote_id.to_string()))
+            .expect("task must exist");
+        f(task);
+    }
+
+    fn remove_task(&self, list_id: &str, remote_id: &str) {
+        let mut s = self.state.lock().unwrap();
+        s.tasks
+            .remove(&(list_id.to_string(), remote_id.to_string()));
+    }
+
+    fn set_incremental_visible(&self, visible: Option<HashSet<(String, String)>>) {
+        let mut s = self.state.lock().unwrap();
+        s.incremental_visible = visible;
+    }
+
+    fn set_elicitation_on_delete(&self, enabled: bool) {
+        let mut s = self.state.lock().unwrap();
+        s.elicitation_on_delete = enabled;
+    }
+
+    fn set_not_found_on_missing_get(&self, enabled: bool) {
+        let mut s = self.state.lock().unwrap();
+        s.not_found_on_missing_get = enabled;
+    }
+
+    fn take_calls(&self) -> Vec<ProviderCall> {
+        let mut s = self.state.lock().unwrap();
+        std::mem::take(&mut s.calls)
+    }
+
+    fn clear_calls(&self) {
+        self.state.lock().unwrap().calls.clear();
+    }
+}
+
+#[async_trait]
+impl TaskProvider for MockProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> ProviderKind {
+        self.kind
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.caps
+    }
+
+    async fn list_containers(&self) -> Result<Vec<RemoteList>> {
+        let mut s = self.state.lock().unwrap();
+        s.calls.push(ProviderCall::ListContainers);
+        Ok(s.lists.clone())
+    }
+
+    async fn ensure_container(&self, name: &str) -> Result<RemoteList> {
+        let mut s = self.state.lock().unwrap();
+        s.calls.push(ProviderCall::EnsureContainer {
+            name: name.to_string(),
+        });
+        if let Some(existing) = s
+            .lists
+            .iter()
+            .find(|l| l.id == name || l.title == name || (name == "~default" && l.is_default))
+        {
+            return Ok(existing.clone());
+        }
+        let list = RemoteList {
+            id: format!("list-{}", name.to_lowercase().replace(' ', "-")),
+            title: name.to_string(),
+            is_default: name == "~default",
+        };
+        s.lists.push(list.clone());
+        Ok(list)
+    }
+
+    async fn fetch_tasks(&self, list_id: &str, scope: FetchScope) -> Result<Vec<RemoteTask>> {
+        let mut s = self.state.lock().unwrap();
+        let (is_full, completed_since) = match scope {
+            FetchScope::Full => (true, None),
+            FetchScope::Incremental { completed_since } => (false, Some(completed_since)),
+        };
+        s.calls.push(ProviderCall::FetchTasks {
+            list_id: list_id.to_string(),
+            is_full,
+            completed_since,
+        });
+        let mut out = Vec::new();
+        for ((l_id, r_id), task) in &s.tasks {
+            if l_id != list_id {
+                continue;
+            }
+            if !is_full
+                && let Some(visible) = &s.incremental_visible
+                && !visible.contains(&(l_id.clone(), r_id.clone()))
+            {
+                continue;
+            }
+            if is_full && task.deleted {
+                continue;
+            }
+            out.push(task.clone());
+        }
+        out.sort_by(|a, b| a.remote_id.cmp(&b.remote_id));
+        Ok(out)
+    }
+
+    async fn get_task(&self, list_id: &str, task_id: &str) -> Result<Option<RemoteTask>> {
+        let mut s = self.state.lock().unwrap();
+        s.calls.push(ProviderCall::GetTask {
+            list_id: list_id.to_string(),
+            task_id: task_id.to_string(),
+        });
+        match s.tasks.get(&(list_id.to_string(), task_id.to_string())) {
+            Some(t) => Ok(Some(t.clone())),
+            None if s.not_found_on_missing_get => {
+                Err(TaskMeshError::NotFound(format!("{list_id}/{task_id}")))
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn create_task(
+        &self,
+        list_id: &str,
+        task: &CanonicalTask,
+        remote_parent_id: Option<&str>,
+        suppress_alarm: bool,
+    ) -> Result<RemoteTask> {
+        let mut s = self.state.lock().unwrap();
+        let remote_id = loop {
+            let candidate = format!("{}-{}", s.id_prefix, s.next_id);
+            s.next_id += 1;
+            if !s
+                .tasks
+                .contains_key(&(list_id.to_string(), candidate.clone()))
+            {
+                break candidate;
+            }
+        };
+        s.calls.push(ProviderCall::CreateTask {
+            list_id: list_id.to_string(),
+            title: task.title.clone(),
+            remote_parent_id: remote_parent_id.map(str::to_string),
+            suppress_alarm,
+            remote_id: remote_id.clone(),
+        });
+        let stored_schedule = if self.caps.due_time {
+            task.schedule.clone()
+        } else {
+            match task.schedule {
+                TaskSchedule::Unscheduled => TaskSchedule::Unscheduled,
+                TaskSchedule::AllDay { date } | TaskSchedule::Timed { date, .. } => {
+                    TaskSchedule::AllDay { date }
+                }
+            }
+        };
+        let remote = RemoteTask {
+            remote_id: remote_id.clone(),
+            list_id: list_id.to_string(),
+            title: task.title.clone(),
+            notes: task.notes.clone(),
+            completed: task.completed,
+            completed_at: task.completed_at,
+            schedule: stored_schedule,
+            deadline_date: matches!(self.kind, ProviderKind::Google)
+                .then_some(task.deadline_date)
+                .flatten(),
+            recurrence: if self.caps.recurrence_write {
+                task.recurrence.clone()
+            } else {
+                None
+            },
+            starred: self.caps.starred && task.starred,
+            priority: self.caps.priority.then_some(task.priority).flatten(),
+            remote_parent_id: if self.caps.subtasks_write {
+                remote_parent_id.map(str::to_string)
+            } else {
+                None
+            },
+            position: task.position.clone(),
+            link: None,
+            modified_at: task.modified_at,
+            deleted: false,
+        };
+        s.tasks
+            .insert((list_id.to_string(), remote_id), remote.clone());
+        Ok(remote)
+    }
+
+    async fn update_task(
+        &self,
+        list_id: &str,
+        remote_task_id: &str,
+        task: &CanonicalTask,
+        remote_parent_id: Option<&str>,
+        suppress_alarm: bool,
+    ) -> Result<RemoteTask> {
+        let mut s = self.state.lock().unwrap();
+        s.calls.push(ProviderCall::UpdateTask {
+            list_id: list_id.to_string(),
+            remote_task_id: remote_task_id.to_string(),
+            title: task.title.clone(),
+            remote_parent_id: remote_parent_id.map(str::to_string),
+            suppress_alarm,
+        });
+        let key = (list_id.to_string(), remote_task_id.to_string());
+        let existing = s
+            .tasks
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| TaskMeshError::NotFound(remote_task_id.to_string()))?;
+
+        let stored_schedule = if self.caps.due_time {
+            task.schedule.clone()
+        } else {
+            match task.schedule {
+                TaskSchedule::Unscheduled => TaskSchedule::Unscheduled,
+                TaskSchedule::AllDay { date } | TaskSchedule::Timed { date, .. } => {
+                    TaskSchedule::AllDay { date }
+                }
+            }
+        };
+        let updated = RemoteTask {
+            remote_id: remote_task_id.to_string(),
+            list_id: list_id.to_string(),
+            title: task.title.clone(),
+            notes: task.notes.clone(),
+            completed: existing.completed,
+            completed_at: existing.completed_at,
+            schedule: stored_schedule,
+            deadline_date: if matches!(self.kind, ProviderKind::Google) {
+                task.deadline_date
+            } else {
+                existing.deadline_date
+            },
+            recurrence: if self.caps.recurrence_write {
+                task.recurrence.clone()
+            } else {
+                existing.recurrence
+            },
+            starred: if self.caps.starred {
+                task.starred
+            } else {
+                existing.starred
+            },
+            priority: if self.caps.priority {
+                task.priority
+            } else {
+                existing.priority
+            },
+            remote_parent_id: if self.caps.subtasks_write {
+                remote_parent_id.map(str::to_string)
+            } else {
+                existing.remote_parent_id
+            },
+            position: task.position.clone().or(existing.position),
+            link: existing.link,
+            modified_at: task.modified_at.or(existing.modified_at),
+            deleted: false,
+        };
+        s.tasks.insert(key, updated.clone());
+        Ok(updated)
+    }
+
+    async fn set_completed(
+        &self,
+        list_id: &str,
+        remote_task_id: &str,
+        completed: bool,
+    ) -> Result<RemoteTask> {
+        let mut s = self.state.lock().unwrap();
+        s.calls.push(ProviderCall::SetCompleted {
+            list_id: list_id.to_string(),
+            remote_task_id: remote_task_id.to_string(),
+            completed,
+        });
+        let key = (list_id.to_string(), remote_task_id.to_string());
+        let existing = s
+            .tasks
+            .get_mut(&key)
+            .ok_or_else(|| TaskMeshError::NotFound(remote_task_id.to_string()))?;
+        existing.completed = completed;
+        existing.completed_at = completed.then(Utc::now);
+        Ok(existing.clone())
+    }
+
+    async fn delete_task(&self, list_id: &str, remote_task_id: &str) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        s.calls.push(ProviderCall::DeleteTask {
+            list_id: list_id.to_string(),
+            remote_task_id: remote_task_id.to_string(),
+        });
+        if s.elicitation_on_delete {
+            return Err(TaskMeshError::ElicitationRequired(
+                "user confirmation form required".to_string(),
+            ));
+        }
+        s.tasks
+            .remove(&(list_id.to_string(), remote_task_id.to_string()));
+        Ok(())
+    }
+}
+
+fn google_caps() -> ProviderCapabilities {
+    ProviderCapabilities {
+        due_time: true,
+        recurrence_read: true,
+        recurrence_write: true,
+        subtasks_read: true,
+        subtasks_write: true,
+        delete: true,
+        reopen: true,
+        starred: true,
+        priority: false,
+        completed_history: true,
+        change_events: false,
+    }
+}
+
+fn apple_full_caps() -> ProviderCapabilities {
+    ProviderCapabilities {
+        due_time: true,
+        recurrence_read: true,
+        recurrence_write: true,
+        subtasks_read: true,
+        subtasks_write: true,
+        delete: true,
+        reopen: true,
+        starred: false,
+        priority: true,
+        completed_history: true,
+        change_events: true,
+    }
+}
+
+fn apple_limited_caps() -> ProviderCapabilities {
+    ProviderCapabilities {
+        due_time: true,
+        recurrence_read: false,
+        recurrence_write: false,
+        subtasks_read: false,
+        subtasks_write: false,
+        delete: true,
+        reopen: true,
+        starred: false,
+        priority: true,
+        completed_history: true,
+        change_events: true,
+    }
+}
+
+fn make_remote(list_id: &str, remote_id: &str, title: &str) -> RemoteTask {
+    RemoteTask {
+        remote_id: remote_id.to_string(),
+        list_id: list_id.to_string(),
+        title: title.to_string(),
+        notes: None,
+        completed: false,
+        completed_at: None,
+        schedule: TaskSchedule::Unscheduled,
+        deadline_date: None,
+        recurrence: None,
+        starred: false,
+        priority: None,
+        remote_parent_id: None,
+        position: None,
+        link: None,
+        modified_at: None,
+        deleted: false,
+    }
+}
+
+fn ts(secs: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(secs, 0).unwrap()
+}
+
+fn basic_config(sync: SyncConfig) -> AppConfig {
+    AppConfig {
+        sync,
+        groups: vec![SyncGroupConfig {
+            id: "default".to_string(),
+            only_scheduled: false,
+            include_completed: true,
+            endpoints: vec![
+                GroupEndpoint {
+                    provider: ProviderKind::Google,
+                    account: None,
+                    list: "~default".to_string(),
+                },
+                GroupEndpoint {
+                    provider: ProviderKind::Apple,
+                    account: None,
+                    list: "Google Tasks".to_string(),
+                },
+            ],
+        }],
+        ..Default::default()
+    }
+}
+
+fn make_setup(
+    config: AppConfig,
+    google_caps: ProviderCapabilities,
+    apple_caps: ProviderCapabilities,
+) -> (SyncEngine, MockProvider, MockProvider) {
+    let google = MockProvider::new("google:default", ProviderKind::Google, google_caps, "g");
+    google.add_list("~default", "My Tasks", true);
+    let apple = MockProvider::new("apple", ProviderKind::Apple, apple_caps, "a");
+    apple.add_list("list-apple", "Google Tasks", false);
+
+    let mut providers: HashMap<String, Arc<dyn TaskProvider>> = HashMap::new();
+    providers.insert("google:default".to_string(), Arc::new(google.clone()));
+    providers.insert("apple".to_string(), Arc::new(apple.clone()));
+
+    let store = StateStore::open_in_memory().unwrap();
+    let engine = SyncEngine::new(config, store, providers);
+    (engine, google, apple)
+}
+
+fn default_opts() -> SyncOptions {
+    SyncOptions::default()
+}
+
+#[tokio::test]
+async fn bidirectional_create_update_complete_and_reopen() {
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+
+    // Create task on Google and another on Apple.
+    let mut g1 = make_remote("~default", "g-init", "Plan trip");
+    g1.notes = Some("book flights".to_string());
+    g1.schedule = TaskSchedule::AllDay {
+        date: NaiveDate::from_ymd_opt(2026, 12, 30).unwrap(),
+    };
+    g1.modified_at = Some(ts(1_800_000_000));
+    google.insert_task(g1);
+
+    let mut a1 = make_remote("list-apple", "a-init", "Call dentist");
+    a1.schedule = TaskSchedule::Timed {
+        date: NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+        time: NaiveTime::from_hms_opt(14, 15, 0).unwrap(),
+        timezone: "Europe/Moscow".to_string(),
+    };
+    a1.modified_at = Some(ts(1_800_000_005));
+    apple.insert_task(a1);
+
+    let r1 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r1.created, 2);
+    assert_eq!(google.tasks_in_list("~default").len(), 2);
+    assert_eq!(apple.tasks_in_list("list-apple").len(), 2);
+
+    let apple_trip = apple
+        .tasks_in_list("list-apple")
+        .into_iter()
+        .find(|t| t.title == "Plan trip")
+        .unwrap();
+    assert_eq!(apple_trip.notes.as_deref(), Some("book flights"));
+
+    let google_dentist = google
+        .tasks_in_list("~default")
+        .into_iter()
+        .find(|t| t.title == "Call dentist")
+        .unwrap();
+    assert_eq!(
+        google_dentist.schedule,
+        TaskSchedule::Timed {
+            date: NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+            time: NaiveTime::from_hms_opt(14, 15, 0).unwrap(),
+            timezone: "Europe/Moscow".to_string(),
+        }
+    );
+
+    // Update title, notes, exact time, and timezone from Google -> Apple.
+    google.mutate_task("~default", "g-init", |t| {
+        t.title = "Plan winter trip".to_string();
+        t.notes = Some("book flights and hotel".to_string());
+        t.schedule = TaskSchedule::Timed {
+            date: NaiveDate::from_ymd_opt(2027, 1, 2).unwrap(),
+            time: NaiveTime::from_hms_opt(9, 45, 0).unwrap(),
+            timezone: "America/New_York".to_string(),
+        };
+        t.modified_at = Some(ts(1_800_000_100));
+    });
+    // Complete Apple-origin task from Apple -> Google.
+    apple.mutate_task("list-apple", "a-init", |t| {
+        t.completed = true;
+        t.completed_at = Some(ts(1_800_000_110));
+        t.modified_at = Some(ts(1_800_000_110));
+    });
+
+    let r2 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r2.updated, 1);
+    assert_eq!(r2.completed, 1);
+
+    let apple_trip = apple
+        .get_stored_task("list-apple", &apple_trip.remote_id)
+        .unwrap();
+    assert_eq!(apple_trip.title, "Plan winter trip");
+    assert_eq!(apple_trip.notes.as_deref(), Some("book flights and hotel"));
+    assert_eq!(
+        apple_trip.schedule,
+        TaskSchedule::Timed {
+            date: NaiveDate::from_ymd_opt(2027, 1, 2).unwrap(),
+            time: NaiveTime::from_hms_opt(9, 45, 0).unwrap(),
+            timezone: "America/New_York".to_string(),
+        }
+    );
+    assert!(
+        google
+            .get_stored_task("~default", &google_dentist.remote_id)
+            .unwrap()
+            .completed
+    );
+
+    // Reopen from Google -> Apple.
+    google.mutate_task("~default", &google_dentist.remote_id, |t| {
+        t.completed = false;
+        t.completed_at = None;
+        t.modified_at = Some(ts(1_800_000_200));
+    });
+    // Complete Google-origin task from Apple -> Google.
+    apple.mutate_task("list-apple", &apple_trip.remote_id, |t| {
+        t.completed = true;
+        t.completed_at = Some(ts(1_800_000_210));
+        t.modified_at = Some(ts(1_800_000_210));
+    });
+
+    let r3 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r3.reopened, 1);
+    assert_eq!(r3.completed, 1);
+    assert!(
+        !apple
+            .get_stored_task("list-apple", "a-init")
+            .unwrap()
+            .completed
+    );
+    assert!(
+        google
+            .get_stored_task("~default", "g-init")
+            .unwrap()
+            .completed
+    );
+
+    // Repeated sync performs zero writes.
+    let r4 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r4.created, 0);
+    assert_eq!(r4.updated, 0);
+    assert_eq!(r4.completed, 0);
+    assert_eq!(r4.reopened, 0);
+    assert_eq!(r4.deleted, 0);
+}
+
+#[tokio::test]
+async fn conflict_policies_resolve_deterministically() {
+    for (policy, g_time, a_time, expected_title) in [
+        (ConflictPolicy::NewestWins, 100, 200, "Apple edit"),
+        (ConflictPolicy::NewestWins, 300, 200, "Google edit"),
+        (ConflictPolicy::NewestWins, 200, 200, "Google edit"),
+        (ConflictPolicy::GoogleWins, 100, 500, "Google edit"),
+        (ConflictPolicy::AppleWins, 500, 100, "Apple edit"),
+    ] {
+        let cfg = basic_config(SyncConfig {
+            conflict_policy: policy,
+            ..Default::default()
+        });
+        let (engine, google, apple) = make_setup(cfg, google_caps(), apple_full_caps());
+
+        google.insert_task(make_remote("~default", "g-1", "Original"));
+        engine.sync(default_opts()).await.unwrap();
+        let apple_id = apple.tasks_in_list("list-apple")[0].remote_id.clone();
+
+        google.mutate_task("~default", "g-1", |t| {
+            t.title = "Google edit".to_string();
+            t.modified_at = Some(ts(1_800_000_000 + g_time));
+        });
+        apple.mutate_task("list-apple", &apple_id, |t| {
+            t.title = "Apple edit".to_string();
+            t.modified_at = Some(ts(1_800_000_000 + a_time));
+        });
+
+        let report = engine.sync(default_opts()).await.unwrap();
+        assert_eq!(report.conflicts, 1, "policy={policy:?}");
+        assert_eq!(
+            google.get_stored_task("~default", "g-1").unwrap().title,
+            expected_title,
+            "policy={policy:?}"
+        );
+        assert_eq!(
+            apple
+                .get_stored_task("list-apple", &apple_id)
+                .unwrap()
+                .title,
+            expected_title,
+            "policy={policy:?}"
+        );
+
+        let repeat = engine.sync(default_opts()).await.unwrap();
+        assert_eq!(repeat.updated, 0);
+        assert_eq!(repeat.conflicts, 0);
+    }
+}
+
+#[tokio::test]
+async fn capability_aware_projection_preserves_unsupported_fields() {
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_limited_caps(),
+    );
+
+    let mut parent = make_remote("~default", "g-parent", "Parent");
+    parent.modified_at = Some(ts(1_800_000_000));
+    google.insert_task(parent);
+
+    let rule = RecurrenceRule {
+        interval: Some(1),
+        daily_schedule: Some(DailySchedule {}),
+        ..Default::default()
+    };
+    let mut child = make_remote("~default", "g-child", "Daily check-in");
+    child.remote_parent_id = Some("g-parent".to_string());
+    child.recurrence = Some(rule.clone());
+    child.starred = true;
+    child.deadline_date = NaiveDate::from_ymd_opt(2027, 2, 1);
+    child.priority = Some(3);
+    child.modified_at = Some(ts(1_800_000_001));
+    google.insert_task(child);
+
+    engine.sync(default_opts()).await.unwrap();
+    let apple_child_id = apple
+        .tasks_in_list("list-apple")
+        .into_iter()
+        .find(|t| t.title == "Daily check-in")
+        .unwrap()
+        .remote_id;
+
+    // Apple updates title while lacking subtasks, recurrence, starred, and deadline support.
+    apple.mutate_task("list-apple", &apple_child_id, |t| {
+        t.title = "Daily standup".to_string();
+        t.priority = Some(1);
+        t.modified_at = Some(ts(1_800_000_100));
+    });
+
+    let r2 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r2.updated, 1);
+
+    let g_child = google.get_stored_task("~default", "g-child").unwrap();
+    assert_eq!(g_child.title, "Daily standup");
+    assert_eq!(g_child.remote_parent_id.as_deref(), Some("g-parent"));
+    assert_eq!(g_child.recurrence, Some(rule));
+    assert!(g_child.starred);
+    assert_eq!(g_child.deadline_date, NaiveDate::from_ymd_opt(2027, 2, 1));
+
+    // Next sync is a clean no-op.
+    let r3 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r3.updated, 0);
+    assert_eq!(r3.created, 0);
+}
+
+#[tokio::test]
+async fn provider_without_due_time_preserves_existing_time_and_timezone() {
+    let mut no_due_time_caps = apple_limited_caps();
+    no_due_time_caps.due_time = false;
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        no_due_time_caps,
+    );
+
+    let mut g1 = make_remote("~default", "g-1", "Standup");
+    g1.schedule = TaskSchedule::Timed {
+        date: NaiveDate::from_ymd_opt(2026, 12, 26).unwrap(),
+        time: NaiveTime::from_hms_opt(10, 30, 0).unwrap(),
+        timezone: "Europe/Berlin".to_string(),
+    };
+    google.insert_task(g1);
+    engine.sync(default_opts()).await.unwrap();
+
+    let apple_id = apple.tasks_in_list("list-apple")[0].remote_id.clone();
+    apple.mutate_task("list-apple", &apple_id, |t| {
+        t.title = "Team standup".to_string();
+    });
+
+    engine.sync(default_opts()).await.unwrap();
+    let g_after = google.get_stored_task("~default", "g-1").unwrap();
+    assert_eq!(g_after.title, "Team standup");
+    assert_eq!(
+        g_after.schedule,
+        TaskSchedule::Timed {
+            date: NaiveDate::from_ymd_opt(2026, 12, 26).unwrap(),
+            time: NaiveTime::from_hms_opt(10, 30, 0).unwrap(),
+            timezone: "Europe/Berlin".to_string(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn read_only_recurrence_and_subtasks_do_not_ping_pong() {
+    let mut ro_caps = apple_full_caps();
+    ro_caps.recurrence_write = false;
+    ro_caps.subtasks_write = false;
+
+    let (engine, google, _apple) =
+        make_setup(basic_config(SyncConfig::default()), google_caps(), ro_caps);
+
+    google.insert_task(make_remote("~default", "g-parent", "Parent"));
+    let mut child = make_remote("~default", "g-child", "Child");
+    child.remote_parent_id = Some("g-parent".to_string());
+    child.recurrence = Some(RecurrenceRule {
+        interval: Some(2),
+        daily_schedule: Some(DailySchedule {}),
+        ..Default::default()
+    });
+    google.insert_task(child);
+
+    let r1 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r1.created, 2);
+
+    let r2 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r2.created, 0);
+    assert_eq!(r2.updated, 0);
+    assert_eq!(r2.conflicts, 0);
+}
+
+#[tokio::test]
+async fn delete_policies_enforce_directionality() {
+    // TwoWay propagates both directions.
+    {
+        let (engine, google, apple) = make_setup(
+            basic_config(SyncConfig {
+                delete_policy: DeletePolicy::TwoWay,
+                ..Default::default()
+            }),
+            google_caps(),
+            apple_full_caps(),
+        );
+        google.insert_task(make_remote("~default", "g-1", "One"));
+        google.insert_task(make_remote("~default", "g-2", "Two"));
+        engine.sync(default_opts()).await.unwrap();
+
+        let apple_tasks = apple.tasks_in_list("list-apple");
+        let a_one = apple_tasks
+            .iter()
+            .find(|t| t.title == "One")
+            .unwrap()
+            .remote_id
+            .clone();
+        let a_two = apple_tasks
+            .iter()
+            .find(|t| t.title == "Two")
+            .unwrap()
+            .remote_id
+            .clone();
+
+        google.remove_task("~default", "g-1");
+        apple.remove_task("list-apple", &a_two);
+
+        let r2 = engine.sync(default_opts()).await.unwrap();
+        assert_eq!(r2.deleted, 2);
+        assert!(apple.get_stored_task("list-apple", &a_one).is_none());
+        assert!(google.get_stored_task("~default", "g-2").is_none());
+    }
+
+    // NoDelete blocks both directions without resurrecting.
+    {
+        let (engine, google, apple) = make_setup(
+            basic_config(SyncConfig {
+                delete_policy: DeletePolicy::NoDelete,
+                ..Default::default()
+            }),
+            google_caps(),
+            apple_full_caps(),
+        );
+        google.insert_task(make_remote("~default", "g-1", "One"));
+        google.insert_task(make_remote("~default", "g-2", "Two"));
+        engine.sync(default_opts()).await.unwrap();
+
+        let a_two = apple
+            .tasks_in_list("list-apple")
+            .into_iter()
+            .find(|t| t.title == "Two")
+            .unwrap()
+            .remote_id;
+
+        google.remove_task("~default", "g-1");
+        apple.remove_task("list-apple", &a_two);
+
+        let r2 = engine.sync(default_opts()).await.unwrap();
+        assert_eq!(r2.deleted, 0);
+        assert_eq!(r2.created, 0);
+        assert_eq!(apple.tasks_in_list("list-apple").len(), 1);
+        assert_eq!(google.tasks_in_list("~default").len(), 1);
+    }
+
+    // GoogleToApple propagates only Google -> Apple.
+    {
+        let (engine, google, apple) = make_setup(
+            basic_config(SyncConfig {
+                delete_policy: DeletePolicy::GoogleToApple,
+                ..Default::default()
+            }),
+            google_caps(),
+            apple_full_caps(),
+        );
+        google.insert_task(make_remote("~default", "g-1", "One"));
+        google.insert_task(make_remote("~default", "g-2", "Two"));
+        engine.sync(default_opts()).await.unwrap();
+
+        let a_two = apple
+            .tasks_in_list("list-apple")
+            .into_iter()
+            .find(|t| t.title == "Two")
+            .unwrap()
+            .remote_id;
+
+        google.remove_task("~default", "g-1");
+        apple.remove_task("list-apple", &a_two);
+
+        let r2 = engine.sync(default_opts()).await.unwrap();
+        assert_eq!(r2.deleted, 1);
+        assert_eq!(apple.tasks_in_list("list-apple").len(), 0);
+        assert_eq!(google.tasks_in_list("~default").len(), 1);
+    }
+
+    // AppleToGoogle propagates only Apple -> Google.
+    {
+        let (engine, google, apple) = make_setup(
+            basic_config(SyncConfig {
+                delete_policy: DeletePolicy::AppleToGoogle,
+                ..Default::default()
+            }),
+            google_caps(),
+            apple_full_caps(),
+        );
+        google.insert_task(make_remote("~default", "g-1", "One"));
+        google.insert_task(make_remote("~default", "g-2", "Two"));
+        engine.sync(default_opts()).await.unwrap();
+
+        let a_two = apple
+            .tasks_in_list("list-apple")
+            .into_iter()
+            .find(|t| t.title == "Two")
+            .unwrap()
+            .remote_id;
+
+        google.remove_task("~default", "g-1");
+        apple.remove_task("list-apple", &a_two);
+
+        let r2 = engine.sync(default_opts()).await.unwrap();
+        assert_eq!(r2.deleted, 1);
+        assert_eq!(apple.tasks_in_list("list-apple").len(), 1);
+        assert_eq!(google.tasks_in_list("~default").len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn mass_delete_circuit_breaker_blocks_by_count_and_ratio_and_allows_override() {
+    // Count guard when group_size < 10.
+    {
+        let cfg = basic_config(SyncConfig {
+            max_deletes_per_cycle: 2,
+            max_delete_ratio: 0.9,
+            ..Default::default()
+        });
+        let (engine, google, apple) = make_setup(cfg, google_caps(), apple_full_caps());
+        for i in 1..=5 {
+            google.insert_task(make_remote(
+                "~default",
+                &format!("g-{i}"),
+                &format!("Task {i}"),
+            ));
+        }
+        engine.sync(default_opts()).await.unwrap();
+
+        // Delete 3 (exceeds max_deletes_per_cycle = 2), update 1, create 1.
+        google.remove_task("~default", "g-1");
+        google.remove_task("~default", "g-2");
+        google.remove_task("~default", "g-3");
+        google.mutate_task("~default", "g-4", |t| {
+            t.title = "Task 4 updated".to_string()
+        });
+        google.insert_task(make_remote("~default", "g-new", "New task"));
+
+        let r = engine.sync(default_opts()).await.unwrap();
+        assert!(r.deletes_blocked);
+        assert_eq!(r.deleted, 0);
+        assert_eq!(r.created, 1);
+        assert_eq!(r.updated, 1);
+        assert!(!r.warnings.is_empty());
+        assert_eq!(apple.tasks_in_list("list-apple").len(), 6);
+        assert!(
+            apple
+                .tasks_in_list("list-apple")
+                .iter()
+                .any(|t| t.title == "Task 4 updated")
+        );
+
+        // Override executes the blocked deletes.
+        let r_override = engine
+            .sync(SyncOptions {
+                allow_mass_delete: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!r_override.deletes_blocked);
+        assert_eq!(r_override.deleted, 3);
+        assert_eq!(apple.tasks_in_list("list-apple").len(), 3);
+    }
+
+    // Ratio guard when group_size >= 10 (4/10 > 0.30 blocked; 3/10 == 0.30 allowed).
+    {
+        let cfg = basic_config(SyncConfig {
+            max_deletes_per_cycle: 20,
+            max_delete_ratio: 0.30,
+            ..Default::default()
+        });
+        let (engine, google, apple) = make_setup(cfg, google_caps(), apple_full_caps());
+        for i in 1..=10 {
+            google.insert_task(make_remote("~default", &format!("g-{i}"), &format!("T{i}")));
+        }
+        engine.sync(default_opts()).await.unwrap();
+
+        for i in 1..=4 {
+            google.remove_task("~default", &format!("g-{i}"));
+        }
+        let r_blocked = engine.sync(default_opts()).await.unwrap();
+        assert!(r_blocked.deletes_blocked);
+        assert_eq!(r_blocked.deleted, 0);
+        assert_eq!(apple.tasks_in_list("list-apple").len(), 10);
+
+        // Re-insert g-4 so only 3/10 deletions remain (exact boundary 0.30).
+        google.insert_task(make_remote("~default", "g-4", "T4"));
+        let r_allowed = engine.sync(default_opts()).await.unwrap();
+        assert!(!r_allowed.deletes_blocked);
+        assert_eq!(r_allowed.deleted, 3);
+        assert_eq!(apple.tasks_in_list("list-apple").len(), 7);
+    }
+}
+
+#[tokio::test]
+async fn elicitation_required_disables_remaining_deletes_without_failing() {
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+    google.insert_task(make_remote("~default", "g-1", "One"));
+    google.insert_task(make_remote("~default", "g-2", "Two"));
+    google.insert_task(make_remote("~default", "g-3", "Three"));
+    engine.sync(default_opts()).await.unwrap();
+
+    let apple_tasks = apple.tasks_in_list("list-apple");
+    let a1 = apple_tasks
+        .iter()
+        .find(|t| t.title == "One")
+        .unwrap()
+        .remote_id
+        .clone();
+    let a2 = apple_tasks
+        .iter()
+        .find(|t| t.title == "Two")
+        .unwrap()
+        .remote_id
+        .clone();
+
+    apple.remove_task("list-apple", &a1);
+    apple.remove_task("list-apple", &a2);
+    google.insert_task(make_remote("~default", "g-new", "Still created"));
+    apple.clear_calls();
+    google.clear_calls();
+    google.set_elicitation_on_delete(true);
+
+    let report = engine.sync(default_opts()).await.unwrap();
+    assert!(report.elicitation_blocked);
+    assert_eq!(report.deleted, 0);
+    assert_eq!(report.created, 1);
+    assert!(!report.warnings.is_empty());
+
+    // Only one delete attempt was issued before switching Google deletes off for the cycle.
+    let delete_calls = google
+        .take_calls()
+        .into_iter()
+        .filter(|c| matches!(c, ProviderCall::DeleteTask { .. }))
+        .count();
+    assert_eq!(delete_calls, 1);
+    assert_eq!(google.tasks_in_list("~default").len(), 4);
+    assert!(
+        apple
+            .tasks_in_list("list-apple")
+            .iter()
+            .any(|t| t.title == "Still created")
+    );
+}
+
+#[tokio::test]
+async fn initial_backfill_suppresses_alarm_deduplicates_and_respects_filters() {
+    let mut cfg = basic_config(SyncConfig::default());
+    cfg.groups[0].only_scheduled = true;
+    cfg.groups[0].include_completed = true;
+    let (engine, google, apple) = make_setup(cfg, google_caps(), apple_full_caps());
+
+    let due_date = NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+    let due_time = NaiveTime::from_hms_opt(8, 0, 0).unwrap();
+
+    // Matching task on both sides (case and internal whitespace differ).
+    let mut g_dup = make_remote("~default", "g-dup", "  Buy   Milk ");
+    g_dup.schedule = TaskSchedule::Timed {
+        date: due_date,
+        time: due_time,
+        timezone: "UTC".to_string(),
+    };
+    g_dup.notes = Some("2%".to_string());
+    google.insert_task(g_dup);
+
+    let mut a_dup = make_remote("list-apple", "a-dup", "buy milk");
+    a_dup.schedule = TaskSchedule::Timed {
+        date: due_date,
+        time: due_time,
+        timezone: "UTC".to_string(),
+    };
+    apple.insert_task(a_dup);
+
+    // Completed task on Google must be created on Apple with suppress_alarm = true.
+    let mut g_done = make_remote("~default", "g-done", "Pay rent");
+    g_done.completed = true;
+    g_done.completed_at = Some(ts(1_800_000_000));
+    g_done.schedule = TaskSchedule::AllDay { date: due_date };
+    google.insert_task(g_done);
+
+    // Unscheduled task is ignored because only_scheduled = true.
+    google.insert_task(make_remote("~default", "g-unsched", "Someday idea"));
+
+    let report = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(report.created, 1);
+    assert_eq!(google.tasks_in_list("~default").len(), 3);
+    assert_eq!(apple.tasks_in_list("list-apple").len(), 2);
+
+    let apple_calls = apple.take_calls();
+    assert!(apple_calls.iter().any(|c| matches!(
+        c,
+        ProviderCall::CreateTask {
+            title,
+            suppress_alarm: true,
+            ..
+        } if title == "Pay rent"
+    )));
+    assert!(
+        google
+            .take_calls()
+            .iter()
+            .any(|c| matches!(c, ProviderCall::FetchTasks { is_full: true, .. }))
+    );
+
+    // Merged notes propagated to existing Apple record without duplicating it.
+    assert_eq!(
+        apple
+            .get_stored_task("list-apple", "a-dup")
+            .unwrap()
+            .notes
+            .as_deref(),
+        Some("2%")
+    );
+}
+
+#[tokio::test]
+async fn incremental_sync_uses_get_task_to_distinguish_completion_deletion_and_open() {
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+
+    google.insert_task(make_remote("~default", "g-complete", "Complete me"));
+    google.insert_task(make_remote("~default", "g-delete-flag", "Delete flag"));
+    google.insert_task(make_remote("~default", "g-delete-404", "Delete 404"));
+    google.insert_task(make_remote("~default", "g-still-open", "Still open"));
+    engine.sync(default_opts()).await.unwrap();
+
+    // Simulate incremental fetch returning empty list while get_task reveals each outcome.
+    google.set_incremental_visible(Some(HashSet::new()));
+    google.set_not_found_on_missing_get(true);
+    google.mutate_task("~default", "g-complete", |t| {
+        t.completed = true;
+        t.completed_at = Some(ts(1_800_000_500));
+    });
+    google.mutate_task("~default", "g-delete-flag", |t| {
+        t.deleted = true;
+    });
+    google.remove_task("~default", "g-delete-404");
+
+    google.clear_calls();
+    let r2 = engine.sync(default_opts()).await.unwrap();
+    let calls = google.take_calls();
+    assert!(calls.iter().any(|c| matches!(
+        c,
+        ProviderCall::FetchTasks {
+            is_full: false,
+            completed_since: Some(_),
+            ..
+        }
+    )));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| matches!(c, ProviderCall::GetTask { .. }))
+            .count(),
+        4
+    );
+
+    assert_eq!(r2.completed, 1);
+    assert_eq!(r2.deleted, 2);
+
+    let apple_tasks = apple.tasks_in_list("list-apple");
+    assert_eq!(apple_tasks.len(), 2);
+    assert!(
+        apple_tasks
+            .iter()
+            .find(|t| t.title == "Complete me")
+            .unwrap()
+            .completed
+    );
+    assert!(
+        !apple_tasks
+            .iter()
+            .find(|t| t.title == "Still open")
+            .unwrap()
+            .completed
+    );
+}
+
+#[tokio::test]
+async fn subtasks_are_created_in_topological_order_with_remote_parent_id() {
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+
+    // Give child a lexicographically smaller ID than parent.
+    let mut child = make_remote("~default", "a-child", "Child step");
+    child.remote_parent_id = Some("z-parent".to_string());
+    google.insert_task(child);
+    google.insert_task(make_remote("~default", "z-parent", "Parent project"));
+
+    let r1 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r1.created, 2);
+
+    let create_calls: Vec<_> = apple
+        .take_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            ProviderCall::CreateTask {
+                title,
+                remote_parent_id,
+                remote_id,
+                ..
+            } => Some((title, remote_parent_id, remote_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(create_calls.len(), 2);
+    assert_eq!(create_calls[0].0, "Parent project");
+    assert_eq!(create_calls[0].1, None);
+    assert_eq!(create_calls[1].0, "Child step");
+    assert_eq!(
+        create_calls[1].1.as_deref(),
+        Some(create_calls[0].2.as_str())
+    );
+
+    // Subsequent sync produces zero churn.
+    let r2 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r2.created, 0);
+    assert_eq!(r2.updated, 0);
+}
+
+#[tokio::test]
+async fn multi_account_google_groups_isolate_identical_list_and_task_ids() {
+    let cfg = AppConfig {
+        groups: vec![
+            SyncGroupConfig {
+                id: "personal".to_string(),
+                only_scheduled: false,
+                include_completed: true,
+                endpoints: vec![
+                    GroupEndpoint {
+                        provider: ProviderKind::Google,
+                        account: Some("personal".to_string()),
+                        list: "~default".to_string(),
+                    },
+                    GroupEndpoint {
+                        provider: ProviderKind::Apple,
+                        account: None,
+                        list: "Personal".to_string(),
+                    },
+                ],
+            },
+            SyncGroupConfig {
+                id: "work".to_string(),
+                only_scheduled: false,
+                include_completed: true,
+                endpoints: vec![
+                    GroupEndpoint {
+                        provider: ProviderKind::Google,
+                        account: Some("work".to_string()),
+                        list: "~default".to_string(),
+                    },
+                    GroupEndpoint {
+                        provider: ProviderKind::Apple,
+                        account: None,
+                        list: "Work".to_string(),
+                    },
+                ],
+            },
+        ],
+        ..Default::default()
+    };
+
+    let personal_google =
+        MockProvider::new("google:personal", ProviderKind::Google, google_caps(), "gp");
+    personal_google.add_list("~default", "My Tasks", true);
+    personal_google.insert_task(make_remote("~default", "t-1", "Buy groceries"));
+
+    let work_google = MockProvider::new("google:work", ProviderKind::Google, google_caps(), "gw");
+    work_google.add_list("~default", "My Tasks", true);
+    work_google.insert_task(make_remote("~default", "t-1", "Prepare Q1 roadmap"));
+
+    let apple = MockProvider::new("apple", ProviderKind::Apple, apple_full_caps(), "a");
+    apple.add_list("apple-personal", "Personal", false);
+    apple.add_list("apple-work", "Work", false);
+
+    let mut providers: HashMap<String, Arc<dyn TaskProvider>> = HashMap::new();
+    providers.insert("google:personal".to_string(), Arc::new(personal_google));
+    providers.insert("google:work".to_string(), Arc::new(work_google));
+    providers.insert("apple".to_string(), Arc::new(apple.clone()));
+
+    let engine = SyncEngine::new(cfg, StateStore::open_in_memory().unwrap(), providers);
+    let report = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(report.created, 2);
+
+    let personal_items = apple.tasks_in_list("apple-personal");
+    let work_items = apple.tasks_in_list("apple-work");
+    assert_eq!(personal_items.len(), 1);
+    assert_eq!(personal_items[0].title, "Buy groceries");
+    assert_eq!(work_items.len(), 1);
+    assert_eq!(work_items[0].title, "Prepare Q1 roadmap");
+
+    // group_filter targets a single group and rejects unknown groups.
+    let single = engine
+        .sync(SyncOptions {
+            group_filter: Some("work".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(single.groups.len(), 1);
+    assert_eq!(single.groups[0].group_id, "work");
+
+    let missing = engine
+        .sync(SyncOptions {
+            group_filter: Some("unknown".to_string()),
+            ..Default::default()
+        })
+        .await;
+    assert!(matches!(missing, Err(TaskMeshError::NotFound(_))));
+}
+
+#[tokio::test]
+async fn dry_run_makes_zero_provider_or_store_mutations() {
+    let google = MockProvider::new("google:default", ProviderKind::Google, google_caps(), "g");
+    google.add_list("~default", "My Tasks", true);
+    google.insert_task(make_remote("~default", "g-1", "Preview task"));
+
+    // Apple container "Google Tasks" does not exist yet.
+    let apple = MockProvider::new("apple", ProviderKind::Apple, apple_full_caps(), "a");
+
+    let mut providers: HashMap<String, Arc<dyn TaskProvider>> = HashMap::new();
+    providers.insert("google:default".to_string(), Arc::new(google.clone()));
+    providers.insert("apple".to_string(), Arc::new(apple.clone()));
+
+    let dir = std::env::temp_dir().join(format!("taskmesh-dry-run-{}", uuid::Uuid::new_v4()));
+    let db_path = dir.join("state.sqlite3");
+    let store = StateStore::open(&db_path).unwrap();
+    let engine = SyncEngine::new(basic_config(SyncConfig::default()), store, providers);
+
+    let report = engine
+        .sync(SyncOptions {
+            dry_run: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(report.dry_run);
+    assert_eq!(report.created, 1);
+
+    for calls in [google.take_calls(), apple.take_calls()] {
+        for call in calls {
+            assert!(
+                matches!(
+                    call,
+                    ProviderCall::ListContainers
+                        | ProviderCall::FetchTasks { .. }
+                        | ProviderCall::GetTask { .. }
+                ),
+                "unexpected mutating call during dry_run: {call:?}"
+            );
+        }
+    }
+
+    let inspect = StateStore::open(&db_path).unwrap();
+    assert!(inspect.get_group_state("default").unwrap().is_none());
+    assert!(
+        inspect
+            .list_canonical_tasks("default", true)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        inspect
+            .list_bindings_for_group("default")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(inspect.list_recent_sync_runs(10).unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn broadcast_events_and_snooze_reschedule_have_zero_ping_pong() {
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+    let mut rx = engine.subscribe();
+
+    let mut g1 = make_remote("~default", "g-1", "Take medication");
+    g1.schedule = TaskSchedule::Timed {
+        date: NaiveDate::from_ymd_opt(2026, 12, 25).unwrap(),
+        time: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+        timezone: "UTC".to_string(),
+    };
+    google.insert_task(g1);
+
+    engine
+        .sync(SyncOptions {
+            trigger: TriggerKind::Poll,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let mut seen = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        seen.push(ev);
+    }
+    assert!(matches!(
+        seen.first(),
+        Some(SyncEvent::RunStarted {
+            trigger: TriggerKind::Poll,
+            group_id,
+        }) if group_id == "default"
+    ));
+    assert!(seen.iter().any(
+        |e| matches!(e, SyncEvent::TaskCreated { provider_id, .. } if provider_id == "apple")
+    ));
+    assert!(matches!(
+        seen.last(),
+        Some(SyncEvent::RunFinished {
+            trigger: TriggerKind::Poll,
+            group_id,
+            success: true,
+        }) if group_id == "default"
+    ));
+
+    // User snoozes reminder on Apple by 1 hour.
+    let apple_id = apple.tasks_in_list("list-apple")[0].remote_id.clone();
+    apple.mutate_task("list-apple", &apple_id, |t| {
+        t.schedule = TaskSchedule::Timed {
+            date: NaiveDate::from_ymd_opt(2026, 12, 25).unwrap(),
+            time: NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+            timezone: "UTC".to_string(),
+        };
+        t.modified_at = Some(ts(1_800_000_300));
+    });
+
+    let r2 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r2.updated, 1);
+    assert_eq!(
+        google.get_stored_task("~default", "g-1").unwrap().schedule,
+        TaskSchedule::Timed {
+            date: NaiveDate::from_ymd_opt(2026, 12, 25).unwrap(),
+            time: NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+            timezone: "UTC".to_string(),
+        }
+    );
+
+    // Following cycles produce zero updates or conflicts.
+    let r3 = engine.sync(default_opts()).await.unwrap();
+    let r4 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r3.updated, 0);
+    assert_eq!(r3.conflicts, 0);
+    assert_eq!(r4.updated, 0);
+    assert_eq!(r4.conflicts, 0);
+}
+
+#[tokio::test]
+async fn missing_provider_instance_returns_config_error() {
+    let engine = SyncEngine::new(
+        basic_config(SyncConfig::default()),
+        StateStore::open_in_memory().unwrap(),
+        HashMap::new(),
+    );
+    let err = engine.sync(default_opts()).await.unwrap_err();
+    assert!(matches!(err, TaskMeshError::Config(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn reopen_capability_false_emits_warning_without_calling_set_completed() {
+    let mut no_reopen = apple_full_caps();
+    no_reopen.reopen = false;
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        no_reopen,
+    );
+
+    let mut g1 = make_remote("~default", "g-1", "Done item");
+    g1.completed = true;
+    g1.completed_at = Some(ts(1_800_000_000));
+    google.insert_task(g1);
+    engine.sync(default_opts()).await.unwrap();
+
+    google.mutate_task("~default", "g-1", |t| {
+        t.completed = false;
+        t.completed_at = None;
+    });
+    apple.clear_calls();
+
+    let report = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(report.reopened, 0);
+    assert_eq!(report.skipped, 1);
+    assert!(!report.warnings.is_empty());
+    assert!(!apple.take_calls().iter().any(|c| matches!(
+        c,
+        ProviderCall::SetCompleted {
+            completed: false,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn include_completed_false_skips_unlinked_completed_but_propagates_bound_completion() {
+    let mut cfg = basic_config(SyncConfig::default());
+    cfg.groups[0].include_completed = false;
+    let (engine, google, apple) = make_setup(cfg, google_caps(), apple_full_caps());
+
+    google.insert_task(make_remote("~default", "g-open", "Active task"));
+    let mut done = make_remote("~default", "g-old-done", "Historical completed");
+    done.completed = true;
+    done.completed_at = Some(ts(1_800_000_000));
+    google.insert_task(done);
+
+    let r1 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r1.created, 1);
+    assert_eq!(apple.tasks_in_list("list-apple").len(), 1);
+    assert_eq!(apple.tasks_in_list("list-apple")[0].title, "Active task");
+
+    // Completing the bound task still propagates completion instead of triggering a false delete.
+    google.mutate_task("~default", "g-open", |t| {
+        t.completed = true;
+        t.completed_at = Some(ts(1_800_000_100));
+    });
+    let r2 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r2.completed, 1);
+    assert_eq!(r2.deleted, 0);
+    assert!(apple.tasks_in_list("list-apple")[0].completed);
+}
+
+#[tokio::test]
+async fn cyclic_parent_references_do_not_hang_or_drop_tasks() {
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+
+    let mut a = make_remote("~default", "g-a", "Cycle A");
+    a.remote_parent_id = Some("g-b".to_string());
+    let mut b = make_remote("~default", "g-b", "Cycle B");
+    b.remote_parent_id = Some("g-a".to_string());
+    google.insert_task(a);
+    google.insert_task(b);
+
+    let r1 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r1.created, 2);
+    assert_eq!(apple.tasks_in_list("list-apple").len(), 2);
+}
+
+#[tokio::test]
+async fn full_backfill_does_not_collapse_duplicate_titles_on_same_provider() {
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+
+    google.insert_task(make_remote("~default", "g-1", "Check email"));
+    google.insert_task(make_remote("~default", "g-2", "Check email"));
+    apple.insert_task(make_remote("list-apple", "a-1", "Check email"));
+
+    let r1 = engine.sync(default_opts()).await.unwrap();
+    // One Google task matches a-1; the second Google task creates a second Apple reminder.
+    assert_eq!(r1.created, 1);
+    assert_eq!(google.tasks_in_list("~default").len(), 2);
+    assert_eq!(apple.tasks_in_list("list-apple").len(), 2);
+}
+
+#[tokio::test]
+async fn force_full_uses_full_scope_and_records_sync_run_history() {
+    let google = MockProvider::new("google:default", ProviderKind::Google, google_caps(), "g");
+    google.add_list("~default", "My Tasks", true);
+    google.insert_task(make_remote("~default", "g-1", "Tracked"));
+
+    let apple = MockProvider::new("apple", ProviderKind::Apple, apple_full_caps(), "a");
+    apple.add_list("list-apple", "Google Tasks", false);
+
+    let mut providers: HashMap<String, Arc<dyn TaskProvider>> = HashMap::new();
+    providers.insert("google:default".to_string(), Arc::new(google.clone()));
+    providers.insert("apple".to_string(), Arc::new(apple));
+
+    let dir = std::env::temp_dir().join(format!("taskmesh-runs-{}", uuid::Uuid::new_v4()));
+    let db_path = dir.join("state.sqlite3");
+    let store = StateStore::open(&db_path).unwrap();
+    let engine = SyncEngine::new(basic_config(SyncConfig::default()), store, providers);
+
+    engine.sync(default_opts()).await.unwrap();
+    google.clear_calls();
+
+    engine
+        .sync(SyncOptions {
+            force_full: true,
+            trigger: TriggerKind::FullReconcile,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    assert!(
+        google
+            .take_calls()
+            .iter()
+            .any(|c| matches!(c, ProviderCall::FetchTasks { is_full: true, .. }))
+    );
+
+    let inspect = StateStore::open(&db_path).unwrap();
+    let runs = inspect.list_recent_sync_runs(10).unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].trigger, TriggerKind::FullReconcile);
+    assert!(runs[0].success);
+    assert_eq!(runs[1].trigger, TriggerKind::Manual);
+    assert_eq!(runs[1].created, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn delete_vs_edit_conflict_preserves_edit_when_delete_has_no_timestamp() {
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+
+    google.insert_task(make_remote("~default", "g-1", "Original"));
+    engine.sync(default_opts()).await.unwrap();
+    let apple_id = apple.tasks_in_list("list-apple")[0].remote_id.clone();
+
+    google.remove_task("~default", "g-1");
+    apple.mutate_task("list-apple", &apple_id, |t| {
+        t.title = "Edited before sync".to_string();
+        t.modified_at = Some(ts(1_800_000_500));
+    });
+
+    let r2 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r2.conflicts, 1);
+    assert_eq!(r2.deleted, 0);
+    assert_eq!(r2.created, 1);
+    assert_eq!(google.tasks_in_list("~default").len(), 1);
+    assert_eq!(
+        google.tasks_in_list("~default")[0].title,
+        "Edited before sync"
+    );
+}
