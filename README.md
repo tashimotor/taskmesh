@@ -1,14 +1,14 @@
 # TaskMesh
 
-TaskMesh is a Cargo workspace in Rust (edition 2024) that synchronizes tasks bidirectionally between Google Tasks (`https://tasksmcp.googleapis.com/mcp/v1`) and Apple Reminders on macOS.
+TaskMesh is a Cargo workspace in Rust (edition 2024) that synchronizes tasks bidirectionally across Google Tasks (`https://tasksmcp.googleapis.com/mcp/v1`) and Apple Reminders on macOS. Sync groups support any-to-any pairings, including same-provider lists and groups with more than two endpoints.
 
 ## Workspace layout
 
-- **crates/taskmesh-core**: defines the core domain types, configuration schema, SQLite state store, and synchronization engine.
-- **crates/taskmesh-macos**: integrates with macOS Keychain (`io.github.tashimotor.taskmesh`), `CFRunLoop` change watchers, and LaunchAgent management.
+- **crates/taskmesh-core**: defines the core domain types, configuration schema, SQLite state store (schema v2, with automatic transactional upgrade from schema v1 on open), and three-way merge synchronization engine supporting any-to-any sync across Google Tasks and Apple Reminders.
+- **crates/taskmesh-macos**: integrates with macOS Keychain (`io.github.tashimotor.taskmesh`), `CFRunLoop` change watchers, LaunchAgent management, and binary signing, embedded `Info.plist`, and System Settings helpers (`permissions.rs`).
 - **crates/taskmesh-provider-google**: implements Google OAuth 2.0 PKCE (`S256`) and the Google Tasks MCP client.
-- **crates/taskmesh-provider-apple**: implements the EventKit reminders provider, alarm snooze handling, and optional read-only SQLite subtask discovery.
-- **crates/taskmesh-cli**: builds the `taskmesh` command-line binary and reactive daemon.
+- **crates/taskmesh-provider-apple**: implements the EventKit reminders provider (including non-prompting authorization status checks), alarm snooze handling, and optional read-only SQLite subtask discovery.
+- **crates/taskmesh-cli**: builds the `taskmesh` command-line binary and reactive daemon. Its source modules are `main.rs` (CLI dispatch), `daemon.rs` (background sync loop), `dashboard.rs` (local status snapshot and plain-text rendering), `interactive.rs` (`inquire`-based menus and sync-link builder), `manage.rs` (account, endpoint, path, and credential helpers), and `onboarding.rs` (interactive setup wizard).
 - **scripts/build-macos.sh**: builds the release binary, validates the embedded `__TEXT,__info_plist` section with `otool`, signs and verifies the executable with `codesign`, and installs it to `~/.local/bin/taskmesh` when `--install` is passed.
 - **docs/**: holds the static GitHub Pages site (`index.html`, `privacy.html`, `terms.html`, `styles.css`, and `.nojekyll`) configured for GitHub Pages from `main` under `/docs`.
 
@@ -70,13 +70,31 @@ endpoints = [
 ]
 ```
 
-Omitting `account` on a Google endpoint defaults to `"default"`. Setting `account` on an Apple endpoint fails validation.
+Omitting `account` on a Google endpoint defaults to `"default"`. Setting `account` on an Apple endpoint fails validation. Each group requires at least 2 endpoints, and each `(provider_instance, list)` pair may appear in at most one group. Groups may pair lists from the same provider (for example two Google accounts or two Apple Reminders lists) or link more than two endpoints in a single group.
+
+The SQLite state store tracks bindings per `(canonical_id, provider_id, list_id)` under schema v2, which supports same-provider and multi-endpoint groups. Opening a schema v1 state database upgrades it automatically to schema v2 inside a transaction and keeps existing groups, canonical tasks, and bindings.
 
 ## Command-line interface
 
-Every subcommand accepts the global `--config <PATH>` option:
+Every subcommand accepts the global `--config <PATH>` option.
 
-- `taskmesh init [--account <ACCOUNT>] [--client-secret <PATH>] [--force]`: creates directories and `config.toml`, and optionally imports Google OAuth client credentials into the token store (default account `default`).
+Running bare `taskmesh` adapts to whether standard input and output are terminals (TTY) and whether `config.toml` exists:
+
+- In a TTY without `config.toml`, `taskmesh` launches the interactive onboarding wizard.
+- In a TTY with `config.toml`, `taskmesh` prints the local status dashboard and opens the interactive dashboard menu.
+- Outside a TTY with `config.toml`, `taskmesh` prints the local status output.
+- Outside a TTY without `config.toml`, `taskmesh` exits with an error directing you to run `taskmesh setup` in a terminal or `taskmesh init --non-interactive`.
+
+Subcommands:
+
+- `taskmesh setup`: runs the interactive onboarding wizard and requires a TTY.
+- `taskmesh init [--account <ACCOUNT>] [--client-secret <PATH>] [--force] [--non-interactive] [--empty]`: creates directories and `config.toml`, and optionally imports Google OAuth client credentials into the token store (default account `default`). Passing `--empty` writes a configuration with no default sync groups, and `--non-interactive` skips prompts. When run without flags in a TTY and `config.toml` does not exist yet, `taskmesh init` delegates to the interactive onboarding wizard.
+- `taskmesh account list` (alias `accounts`): prints configured Google account profiles, group membership, credential status, and token status without printing secret values.
+- `taskmesh account add <label> [--provider <PROVIDER>] [--client-secret <PATH>] [--per-account-secret | --shared-client-secret] [--no-login]`: adds a Google account profile (`--provider` defaults to `google`; Apple Reminders needs no account profile or login). Passing `--client-secret` imports credentials into the shared `default` slot when unset, or under `<label>` otherwise; `--per-account-secret` forces storage under `<label>`, and `--shared-client-secret` writes to `default` (overwriting if present). Interactive OAuth login runs automatically unless `--no-login` is passed.
+- `taskmesh account remove <label> [--provider <PROVIDER>] [--purge-secrets]`: removes the Google account profile and its OAuth token without deleting remote tasks. Passing `--purge-secrets` also deletes stored client credentials; it keeps shared `default` credentials when other Google accounts remain configured.
+- `taskmesh link list` (aliases `links`, `group`, `groups`): prints configured sync groups, endpoints, filter flags, and warnings for same-provider groups using `google_to_apple` or `apple_to_google` delete policies.
+- `taskmesh link add [--id <ID>] --endpoint <SPEC> --endpoint <SPEC>... [--only-scheduled] [--no-completed]`: adds a sync group linking at least 2 endpoints. Each `<SPEC>` uses `apple:<list>` or `google:<account>:<list>`. When `--id` is omitted, TaskMesh derives a unique group ID from the first two endpoint list names. Passing `--only-scheduled` limits sync to tasks with a due date or scheduled time, and `--no-completed` excludes completed tasks.
+- `taskmesh link remove <id>`: removes the sync group from `config.toml` and deletes its local state rows from SQLite without deleting remote tasks.
 - `taskmesh auth login [--account <ACCOUNT>]`: runs interactive OAuth 2.0 PKCE login in the browser for the selected Google account profile (default `default`).
 - `taskmesh auth status [--account <ACCOUNT>]`: prints client credential and token status without printing secret values (checks all configured accounts when `--account` is omitted).
 - `taskmesh auth logout [--account <ACCOUNT>]`: deletes only the stored OAuth token for the selected Google account profile (default `default`), leaving stored client credentials intact.
@@ -85,7 +103,7 @@ Every subcommand accepts the global `--config <PATH>` option:
 - `taskmesh daemon`: runs the reactive background synchronization daemon.
 - `taskmesh service install|uninstall|start|stop|status`: manages the macOS LaunchAgent plist (`io.github.tashimotor.taskmesh`).
 - `taskmesh service logs [--lines <LINES>]`: prints trailing lines per daemon log file (default `50`).
-- `taskmesh status`: prints config and state DB paths, accounts, groups, recent sync runs, and LaunchAgent status.
+- `taskmesh status`: prints the local status dashboard (without network calls or TCC prompts), config and state DB paths, accounts, groups, recent sync runs, and LaunchAgent status.
 - `taskmesh doctor`: checks configuration, state DB, macOS signing, embedded `__TEXT,__info_plist`, token store, Google MCP connectivity, EventKit access, and optional subtask SQLite availability.
 
 Run `taskmesh sync --full` after replacing a synced list with a new list ID.
