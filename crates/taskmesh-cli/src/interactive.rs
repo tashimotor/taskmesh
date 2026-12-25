@@ -19,7 +19,7 @@ use taskmesh_core::error::{Result, TaskMeshError};
 use taskmesh_core::model::RemoteList;
 use taskmesh_core::provider::{ProviderKind, TaskProvider};
 use taskmesh_core::store::StateStore;
-use taskmesh_provider_apple::{AppleRemindersProvider, RemindersAuthStatus};
+use taskmesh_provider_apple::AppleRemindersProvider;
 use taskmesh_provider_google::{DEFAULT_OAUTH_SCOPE, TokenManager, load_client_secret_file};
 
 use crate::{AppPaths, OAUTH_LOGIN_TIMEOUT, ServiceCommand, daemon, dashboard, manage, onboarding};
@@ -698,9 +698,10 @@ async fn run_manage_accounts(paths: &AppPaths) -> Result<PromptOutcome<bool>> {
             ));
         }
 
-        let show_apple = config.uses_provider(ProviderKind::Apple)
-            || taskmesh_provider_apple::reminders_authorization_status()
-                == RemindersAuthStatus::FullAccess;
+        let show_apple = crate::dashboard::should_show_apple_account(
+            config.uses_provider(ProviderKind::Apple),
+            taskmesh_provider_apple::reminders_authorization_status(),
+        );
         if show_apple {
             options.push(MenuOption::new(
                 ManageAccountChoice::Apple,

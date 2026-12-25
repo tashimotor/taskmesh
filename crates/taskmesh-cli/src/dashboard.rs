@@ -265,6 +265,14 @@ pub fn format_relative_time(now: DateTime<Utc>, then: DateTime<Utc>) -> String {
     }
 }
 
+/// Returns `true` when Apple Reminders should appear in account listings.
+pub(crate) fn should_show_apple_account(
+    used_by_groups: bool,
+    reminders_auth: RemindersAuthStatus,
+) -> bool {
+    used_by_groups || reminders_auth == RemindersAuthStatus::FullAccess
+}
+
 /// Renders a scrollback-friendly plain-text status dashboard from `snapshot`.
 pub fn format_dashboard(snapshot: &DashboardSnapshot) -> String {
     let mut out = String::new();
@@ -296,7 +304,7 @@ pub fn format_dashboard(snapshot: &DashboardSnapshot) -> String {
             )
         })
         .collect();
-    if snapshot.apple.used_by_groups {
+    if should_show_apple_account(snapshot.apple.used_by_groups, snapshot.apple.reminders_auth) {
         account_rows.push((
             "apple:reminders".to_string(),
             format_apple_status(&snapshot.apple),
@@ -652,7 +660,7 @@ mod tests {
     }
 
     #[test]
-    fn format_dashboard_hides_apple_for_empty_config_even_with_full_access() {
+    fn format_dashboard_shows_apple_when_full_access_granted_without_links() {
         let now = Utc.with_ymd_and_hms(2026, 12, 25, 12, 0, 0).unwrap();
         let snapshot = DashboardSnapshot {
             now,
@@ -679,58 +687,62 @@ mod tests {
         };
 
         let rendered = format_dashboard(&snapshot);
-        assert!(rendered.contains("Accounts:\n  (none configured)"));
-        assert!(!rendered.contains("apple:reminders"));
+        assert!(rendered.contains("apple:reminders  full access"));
         assert!(rendered.contains("Sync links:\n  (none configured)"));
     }
 
     #[test]
     fn format_dashboard_hides_apple_for_google_only_config() {
         let now = Utc.with_ymd_and_hms(2026, 12, 25, 12, 0, 0).unwrap();
-        let snapshot = DashboardSnapshot {
-            now,
-            config_path: "/tmp/google-only.toml".into(),
-            config_exists: true,
-            config_error: None,
-            state_db_path: "/tmp/state.sqlite3".into(),
-            state_db_exists: false,
-            state_db_error: None,
-            service: ServiceSnapshot::Status {
-                label: "io.github.tashimotor.taskmesh".to_string(),
-                installed: false,
-                loaded: false,
-            },
-            last_run: None,
-            recent_runs: Vec::new(),
-            google_accounts: vec![GoogleAccountSnapshot {
-                account: "personal".to_string(),
-                has_client_credentials: true,
-                has_token: true,
-                token_expired_without_refresh: false,
-                error: None,
-            }],
-            apple: AppleAccountSnapshot {
-                used_by_groups: false,
-                reminders_auth: RemindersAuthStatus::FullAccess,
-                subtasks_probe: None,
-            },
-            links: vec![LinkSnapshot {
-                id: "shared".to_string(),
-                endpoints: vec![
-                    "google:personal [~default]".to_string(),
-                    "google:work [~default]".to_string(),
-                ],
-                only_scheduled: false,
-                include_completed: true,
-                last_successful_sync_at: None,
-                warning: None,
-            }],
-        };
+        for reminders_auth in [
+            RemindersAuthStatus::NotDetermined,
+            RemindersAuthStatus::Unknown(0),
+        ] {
+            let snapshot = DashboardSnapshot {
+                now,
+                config_path: "/tmp/google-only.toml".into(),
+                config_exists: true,
+                config_error: None,
+                state_db_path: "/tmp/state.sqlite3".into(),
+                state_db_exists: false,
+                state_db_error: None,
+                service: ServiceSnapshot::Status {
+                    label: "io.github.tashimotor.taskmesh".to_string(),
+                    installed: false,
+                    loaded: false,
+                },
+                last_run: None,
+                recent_runs: Vec::new(),
+                google_accounts: vec![GoogleAccountSnapshot {
+                    account: "personal".to_string(),
+                    has_client_credentials: true,
+                    has_token: true,
+                    token_expired_without_refresh: false,
+                    error: None,
+                }],
+                apple: AppleAccountSnapshot {
+                    used_by_groups: false,
+                    reminders_auth,
+                    subtasks_probe: None,
+                },
+                links: vec![LinkSnapshot {
+                    id: "shared".to_string(),
+                    endpoints: vec![
+                        "google:personal [~default]".to_string(),
+                        "google:work [~default]".to_string(),
+                    ],
+                    only_scheduled: false,
+                    include_completed: true,
+                    last_successful_sync_at: None,
+                    warning: None,
+                }],
+            };
 
-        let rendered = format_dashboard(&snapshot);
-        assert!(rendered.contains("google:personal"));
-        assert!(!rendered.contains("apple:reminders"));
-        assert!(rendered.contains("[shared]"));
+            let rendered = format_dashboard(&snapshot);
+            assert!(rendered.contains("google:personal"));
+            assert!(!rendered.contains("apple:reminders"));
+            assert!(rendered.contains("[shared]"));
+        }
     }
 
     #[test]
@@ -751,8 +763,12 @@ mod tests {
         assert!(snapshot.apple.subtasks_probe.is_none());
 
         let rendered = format_dashboard(&snapshot);
-        assert!(rendered.contains("Accounts:\n  (none configured)"));
-        assert!(!rendered.contains("apple:reminders"));
+        let expect_apple =
+            should_show_apple_account(snapshot.apple.used_by_groups, snapshot.apple.reminders_auth);
+        assert_eq!(rendered.contains("apple:reminders"), expect_apple);
+        if !expect_apple {
+            assert!(rendered.contains("Accounts:\n  (none configured)"));
+        }
 
         let _ = fs::remove_dir_all(paths.config_path.parent().unwrap());
     }
@@ -894,10 +910,12 @@ mod tests {
         assert!(snapshot.apple.subtasks_probe.is_none());
 
         let rendered = format_dashboard(&snapshot);
+        let expect_apple =
+            should_show_apple_account(snapshot.apple.used_by_groups, snapshot.apple.reminders_auth);
         assert!(!rendered.contains("test-access-token"));
         assert!(!rendered.contains("test-refresh-token"));
         assert!(!rendered.contains("test-client-secret"));
-        assert!(!rendered.contains("apple:reminders"));
+        assert_eq!(rendered.contains("apple:reminders"), expect_apple);
         assert!(rendered.contains("google:personal"));
         assert!(rendered.contains("authorized"));
         assert!(rendered.contains("[shared]"));
