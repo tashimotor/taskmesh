@@ -2,7 +2,9 @@
 
 mod daemon;
 mod dashboard;
+mod interactive;
 mod manage;
+mod onboarding;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -49,16 +51,54 @@ struct Cli {
     config: Option<PathBuf>,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryAction {
+    Onboarding,
+    DashboardMenu,
+    PrintStatus,
+    MissingConfigError,
+}
+
+pub(crate) fn decide_bare_entry(is_tty: bool, config_exists: bool) -> EntryAction {
+    match (is_tty, config_exists) {
+        (true, false) => EntryAction::Onboarding,
+        (true, true) => EntryAction::DashboardMenu,
+        (false, true) => EntryAction::PrintStatus,
+        (false, false) => EntryAction::MissingConfigError,
+    }
+}
+
+pub(crate) fn should_delegate_init_to_onboarding(
+    is_tty: bool,
+    config_exists: bool,
+    has_flags: bool,
+) -> bool {
+    is_tty && !config_exists && !has_flags
+}
+
+fn init_has_explicit_flags(
+    account: Option<&str>,
+    client_secret: Option<&Path>,
+    force: bool,
+    non_interactive: bool,
+    empty: bool,
+) -> bool {
+    account.is_some() || client_secret.is_some() || force || non_interactive || empty
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Run the interactive first-time setup wizard.
+    Setup,
+
     /// Initialize configuration, directories, and optional Google OAuth client credentials.
     Init {
-        /// Google account profile name to associate with --client-secret.
-        #[arg(long, default_value = DEFAULT_GOOGLE_ACCOUNT)]
-        account: String,
+        /// Google account profile name to associate with --client-secret (defaults to 'default').
+        #[arg(long)]
+        account: Option<String>,
 
         /// Path to a Google OAuth client_secret.json file to import into the token store.
         #[arg(long, value_name = "PATH")]
@@ -245,7 +285,7 @@ enum AuthCommand {
 }
 
 #[derive(Debug, Subcommand)]
-enum ServiceCommand {
+pub(crate) enum ServiceCommand {
     /// Install and bootstrap the LaunchAgent plist.
     Install,
     /// Stop and remove the LaunchAgent plist.
@@ -301,7 +341,7 @@ impl AppPaths {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let is_daemon = matches!(cli.command, Commands::Daemon);
+    let is_daemon = matches!(cli.command, Some(Commands::Daemon));
 
     if !is_daemon {
         init_cli_logging();
@@ -318,22 +358,60 @@ async fn main() -> ExitCode {
 
 async fn run_cli(cli: Cli) -> Result<()> {
     let paths = AppPaths::resolve(cli.config.as_deref())?;
+    let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
 
-    match cli.command {
+    let Some(command) = cli.command else {
+        return match decide_bare_entry(is_tty, paths.config_path.exists()) {
+            EntryAction::Onboarding => onboarding::run(&paths, cli.config.as_deref()).await,
+            EntryAction::DashboardMenu => {
+                interactive::run_dashboard_menu(&paths, cli.config.as_deref()).await
+            }
+            EntryAction::PrintStatus => cmd_status(&paths, cli.config.as_deref()),
+            EntryAction::MissingConfigError => Err(TaskMeshError::Config(format!(
+                "config file not found at '{}': run 'taskmesh setup' in a terminal or 'taskmesh init --non-interactive'",
+                paths.config_path.display()
+            ))),
+        };
+    };
+
+    match command {
+        Commands::Setup => {
+            if !is_tty {
+                return Err(TaskMeshError::Config(
+                    "interactive setup requires a terminal (TTY); run 'taskmesh init --non-interactive'"
+                        .to_string(),
+                ));
+            }
+            onboarding::run(&paths, cli.config.as_deref()).await
+        }
         Commands::Init {
             account,
             client_secret,
             force,
             non_interactive,
             empty,
-        } => cmd_init(
-            &paths,
-            &account,
-            client_secret.as_deref(),
-            force,
-            non_interactive,
-            empty,
-        ),
+        } => {
+            let has_flags = init_has_explicit_flags(
+                account.as_deref(),
+                client_secret.as_deref(),
+                force,
+                non_interactive,
+                empty,
+            );
+            if should_delegate_init_to_onboarding(is_tty, paths.config_path.exists(), has_flags) {
+                onboarding::run(&paths, cli.config.as_deref()).await
+            } else {
+                let account = account.as_deref().unwrap_or(DEFAULT_GOOGLE_ACCOUNT);
+                cmd_init(
+                    &paths,
+                    account,
+                    client_secret.as_deref(),
+                    force,
+                    non_interactive,
+                    empty,
+                )
+            }
+        }
         Commands::Account { command } => match command {
             AccountCommand::List => cmd_account_list(&paths),
             AccountCommand::Add {
@@ -795,7 +873,7 @@ fn describe_client_credentials_status(
     }
 }
 
-async fn cmd_auth_login(paths: &AppPaths, account: &str) -> Result<()> {
+pub(crate) async fn cmd_auth_login(paths: &AppPaths, account: &str) -> Result<()> {
     validate_account_name(account)?;
     let config = load_config(&paths.config_path)?;
     let token_store = select_token_store(config.security.token_store, &paths.data_dir)?;
@@ -949,7 +1027,7 @@ async fn cmd_lists(paths: &AppPaths, account_filter: Option<&str>) -> Result<()>
     Ok(())
 }
 
-fn print_container_list(lists: &[taskmesh_core::model::RemoteList]) {
+pub(crate) fn print_container_list(lists: &[taskmesh_core::model::RemoteList]) {
     if lists.is_empty() {
         println!("  (none)");
         return;
@@ -968,7 +1046,7 @@ fn open_state_store_for_sync(path: &Path, dry_run: bool) -> Result<StateStore> {
     }
 }
 
-async fn cmd_sync(
+pub(crate) async fn cmd_sync(
     paths: &AppPaths,
     full: bool,
     dry_run: bool,
@@ -1046,7 +1124,7 @@ pub(crate) fn build_launch_agent_config(
     LaunchAgentConfig::default_for_user(program_path, config_path)
 }
 
-fn cmd_service(
+pub(crate) fn cmd_service(
     paths: &AppPaths,
     explicit_config: Option<&Path>,
     command: ServiceCommand,
@@ -1128,7 +1206,7 @@ fn cmd_service_logs(log_dir: &Path, lines: usize) -> Result<()> {
     Ok(())
 }
 
-fn cmd_status(paths: &AppPaths, explicit_config: Option<&Path>) -> Result<()> {
+pub(crate) fn cmd_status(paths: &AppPaths, explicit_config: Option<&Path>) -> Result<()> {
     let snapshot = dashboard::collect_snapshot(paths, explicit_config);
     print!("{}", dashboard::format_dashboard(&snapshot));
     println!();
@@ -1185,7 +1263,7 @@ fn cmd_status(paths: &AppPaths, explicit_config: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_doctor(paths: &AppPaths) -> Result<()> {
+pub(crate) async fn cmd_doctor(paths: &AppPaths) -> Result<()> {
     let mut failures = 0usize;
 
     let config = match load_config(&paths.config_path) {
@@ -1537,13 +1615,13 @@ mod tests {
         assert_eq!(init.config, Some(PathBuf::from("/tmp/custom.toml")));
         assert!(matches!(
             init.command,
-            Commands::Init {
-                account,
+            Some(Commands::Init {
+                account: Some(account),
                 client_secret: Some(_),
                 force: true,
                 non_interactive: true,
                 empty: true,
-            } if account == "work"
+            }) if account == "work"
         ));
 
         for alias in ["account", "accounts"] {
@@ -1551,9 +1629,9 @@ mod tests {
                 Cli::try_parse_from(["taskmesh", alias, "list"])
                     .unwrap()
                     .command,
-                Commands::Account {
+                Some(Commands::Account {
                     command: AccountCommand::List
-                }
+                })
             ));
         }
         let account_add = Cli::try_parse_from([
@@ -1571,7 +1649,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             account_add.command,
-            Commands::Account {
+            Some(Commands::Account {
                 command: AccountCommand::Add {
                     label,
                     provider,
@@ -1580,7 +1658,7 @@ mod tests {
                     shared_client_secret: false,
                     no_login: true,
                 }
-            } if label == "work" && provider == "google"
+            }) if label == "work" && provider == "google"
         ));
         let account_add_shared = Cli::try_parse_from([
             "taskmesh",
@@ -1594,14 +1672,14 @@ mod tests {
         .unwrap();
         assert!(matches!(
             account_add_shared.command,
-            Commands::Account {
+            Some(Commands::Account {
                 command: AccountCommand::Add {
                     shared_client_secret: true,
                     per_account_secret: false,
                     no_login: false,
                     ..
                 }
-            }
+            })
         ));
         assert!(
             Cli::try_parse_from([
@@ -1626,13 +1704,13 @@ mod tests {
         .unwrap();
         assert!(matches!(
             account_remove.command,
-            Commands::Account {
+            Some(Commands::Account {
                 command: AccountCommand::Remove {
                     label,
                     provider,
                     purge_secrets: true,
                 }
-            } if label == "work" && provider == "google"
+            }) if label == "work" && provider == "google"
         ));
 
         for alias in ["link", "links", "group", "groups"] {
@@ -1640,9 +1718,9 @@ mod tests {
                 Cli::try_parse_from(["taskmesh", alias, "list"])
                     .unwrap()
                     .command,
-                Commands::Link {
+                Some(Commands::Link {
                     command: LinkCommand::List
-                }
+                })
             ));
         }
         let link_add = Cli::try_parse_from([
@@ -1661,51 +1739,51 @@ mod tests {
         .unwrap();
         assert!(matches!(
             link_add.command,
-            Commands::Link {
+            Some(Commands::Link {
                 command: LinkCommand::Add {
                     id: Some(id),
                     endpoints,
                     only_scheduled: true,
                     no_completed: true,
                 }
-            } if id == "work-sync" && endpoints == vec!["google:work:Work", "apple:Work"]
+            }) if id == "work-sync" && endpoints == vec!["google:work:Work", "apple:Work"]
         ));
         let link_remove = Cli::try_parse_from(["taskmesh", "link", "remove", "work-sync"]).unwrap();
         assert!(matches!(
             link_remove.command,
-            Commands::Link {
+            Some(Commands::Link {
                 command: LinkCommand::Remove { id }
-            } if id == "work-sync"
+            }) if id == "work-sync"
         ));
 
         let login = Cli::try_parse_from(["taskmesh", "auth", "login", "--account", "p"]).unwrap();
         assert!(matches!(
             login.command,
-            Commands::Auth {
+            Some(Commands::Auth {
                 command: AuthCommand::Login { account }
-            } if account == "p"
+            }) if account == "p"
         ));
 
         let auth_status = Cli::try_parse_from(["taskmesh", "auth", "status"]).unwrap();
         assert!(matches!(
             auth_status.command,
-            Commands::Auth {
+            Some(Commands::Auth {
                 command: AuthCommand::Status { account: None }
-            }
+            })
         ));
 
         let logout = Cli::try_parse_from(["taskmesh", "auth", "logout"]).unwrap();
         assert!(matches!(
             logout.command,
-            Commands::Auth {
+            Some(Commands::Auth {
                 command: AuthCommand::Logout { account }
-            } if account == "default"
+            }) if account == "default"
         ));
 
         let lists = Cli::try_parse_from(["taskmesh", "lists", "--account", "work"]).unwrap();
         assert!(matches!(
             lists.command,
-            Commands::Lists { account: Some(a) } if a == "work"
+            Some(Commands::Lists { account: Some(a) }) if a == "work"
         ));
 
         let sync = Cli::try_parse_from([
@@ -1721,26 +1799,26 @@ mod tests {
         .unwrap();
         assert!(matches!(
             sync.command,
-            Commands::Sync {
+            Some(Commands::Sync {
                 once: true,
                 full: true,
                 dry_run: true,
                 allow_mass_delete: true,
                 group: Some(g)
-            } if g == "personal"
+            }) if g == "personal"
         ));
 
         assert!(matches!(
             Cli::try_parse_from(["taskmesh", "daemon"]).unwrap().command,
-            Commands::Daemon
+            Some(Commands::Daemon)
         ));
         assert!(matches!(
             Cli::try_parse_from(["taskmesh", "status"]).unwrap().command,
-            Commands::Status
+            Some(Commands::Status)
         ));
         assert!(matches!(
             Cli::try_parse_from(["taskmesh", "doctor"]).unwrap().command,
-            Commands::Doctor
+            Some(Commands::Doctor)
         ));
 
         for sub in ["install", "uninstall", "start", "stop", "status"] {
@@ -1749,9 +1827,9 @@ mod tests {
         let logs = Cli::try_parse_from(["taskmesh", "service", "logs", "--lines", "120"]).unwrap();
         assert!(matches!(
             logs.command,
-            Commands::Service {
+            Some(Commands::Service {
                 command: ServiceCommand::Logs { lines: 120 }
-            }
+            })
         ));
     }
 
@@ -1926,5 +2004,84 @@ mod tests {
         assert!(store.get_group_state("p-sync").unwrap().is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_entry_dispatch_respects_tty_and_config() {
+        assert_eq!(decide_bare_entry(true, false), EntryAction::Onboarding);
+        assert_eq!(decide_bare_entry(true, true), EntryAction::DashboardMenu);
+        assert_eq!(decide_bare_entry(false, true), EntryAction::PrintStatus);
+        assert_eq!(
+            decide_bare_entry(false, false),
+            EntryAction::MissingConfigError
+        );
+    }
+
+    #[test]
+    fn init_delegates_to_onboarding_only_when_bare_tty_and_missing_config() {
+        assert!(should_delegate_init_to_onboarding(true, false, false));
+        assert!(!should_delegate_init_to_onboarding(false, false, false));
+        assert!(!should_delegate_init_to_onboarding(true, true, false));
+
+        let bare = Cli::try_parse_from(["taskmesh", "init"]).unwrap();
+        let Commands::Init {
+            account,
+            client_secret,
+            force,
+            non_interactive,
+            empty,
+        } = bare.command.unwrap()
+        else {
+            panic!("expected init subcommand");
+        };
+        assert!(!init_has_explicit_flags(
+            account.as_deref(),
+            client_secret.as_deref(),
+            force,
+            non_interactive,
+            empty,
+        ));
+
+        for args in [
+            vec!["taskmesh", "init", "--non-interactive"],
+            vec!["taskmesh", "init", "--empty"],
+            vec!["taskmesh", "init", "--client-secret", "/tmp/cs.json"],
+            vec!["taskmesh", "init", "--force"],
+            vec!["taskmesh", "init", "--account", "default"],
+            vec!["taskmesh", "init", "--account", "work"],
+        ] {
+            let parsed = Cli::try_parse_from(&args).unwrap();
+            let Commands::Init {
+                account,
+                client_secret,
+                force,
+                non_interactive,
+                empty,
+            } = parsed.command.unwrap()
+            else {
+                panic!("expected init subcommand for {args:?}");
+            };
+            let has_flags = init_has_explicit_flags(
+                account.as_deref(),
+                client_secret.as_deref(),
+                force,
+                non_interactive,
+                empty,
+            );
+            assert!(has_flags, "expected has_flags=true for {args:?}");
+            assert!(
+                !should_delegate_init_to_onboarding(true, false, has_flags),
+                "expected no onboarding delegation for {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_parses_none_command_and_setup() {
+        assert!(Cli::try_parse_from(["taskmesh"]).unwrap().command.is_none());
+        assert!(matches!(
+            Cli::try_parse_from(["taskmesh", "setup"]).unwrap().command,
+            Some(Commands::Setup)
+        ));
     }
 }

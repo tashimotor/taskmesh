@@ -150,7 +150,6 @@ pub fn format_endpoint_label(ep: &GroupEndpoint) -> String {
 }
 
 /// Selects the config reference for a Google task list (`~default`, unique title, or ID).
-#[allow(dead_code)]
 pub fn choose_google_list_ref(list: &RemoteList, all_lists: &[RemoteList]) -> String {
     if list.is_default {
         return DEFAULT_GOOGLE_LIST.to_string();
@@ -159,12 +158,10 @@ pub fn choose_google_list_ref(list: &RemoteList, all_lists: &[RemoteList]) -> St
 }
 
 /// Selects the config reference for an Apple Reminders list (unique title or ID).
-#[allow(dead_code)]
 pub fn choose_apple_list_ref(list: &RemoteList, all_lists: &[RemoteList]) -> String {
     choose_unique_title_or_id(list, all_lists)
 }
 
-#[allow(dead_code)]
 fn choose_unique_title_or_id(list: &RemoteList, all_lists: &[RemoteList]) -> String {
     if !list.title.trim().is_empty()
         && !all_lists
