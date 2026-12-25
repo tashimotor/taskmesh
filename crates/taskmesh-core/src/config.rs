@@ -377,18 +377,18 @@ pub enum SnoozeSyncMode {
     LocalOnly,
 }
 
-/// Validates that a Google account profile name matches ASCII `[a-zA-Z0-9_-]{1,64}`.
+/// Validates that a Google account profile name matches lowercase ASCII `[a-z0-9_-]{1,64}`.
 pub fn validate_account_name(name: &str) -> Result<()> {
     let valid = !name.is_empty()
         && name.len() <= 64
         && name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
     if valid {
         Ok(())
     } else {
         Err(TaskMeshError::Config(format!(
-            "invalid account name '{name}': must match ASCII [a-zA-Z0-9_-]{{1,64}}"
+            "invalid account name '{name}': must match ASCII [a-z0-9_-]{{1,64}}"
         )))
     }
 }
@@ -608,11 +608,13 @@ endpoints = [
     #[test]
     fn validate_account_name_enforces_ascii_charset_and_length() {
         assert!(validate_account_name("default").is_ok());
-        assert!(validate_account_name("Work_Acct-01").is_ok());
+        assert!(validate_account_name("work_acct-01").is_ok());
         assert!(validate_account_name(&"a".repeat(64)).is_ok());
 
         for bad in [
             "",
+            "Work",
+            "Work_Acct-01",
             "../etc",
             "a/b",
             "work account",

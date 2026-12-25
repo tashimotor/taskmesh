@@ -10,7 +10,7 @@ TaskMesh is a Cargo workspace in Rust (edition 2024) that synchronizes tasks bid
 - **crates/taskmesh-provider-apple**: implements the EventKit reminders provider, alarm snooze handling, and optional read-only SQLite subtask discovery.
 - **crates/taskmesh-cli**: builds the `taskmesh` command-line binary and reactive daemon.
 - **scripts/build-macos.sh**: builds the release binary, validates the embedded `__TEXT,__info_plist` section with `otool`, signs and verifies the executable with `codesign`, and installs it to `~/.local/bin/taskmesh` when `--install` is passed.
-- **docs/**: hosts the static GitHub Pages site (`index.html`, `privacy.html`, `terms.html`, `styles.css`, and `.nojekyll`) published from `main` under `/docs`.
+- **docs/**: holds the static GitHub Pages site (`index.html`, `privacy.html`, `terms.html`, `styles.css`, and `.nojekyll`) configured for GitHub Pages from `main` under `/docs`.
 
 The root `Cargo.toml` declares shared dependency requirements under `[workspace.dependencies]` and defines internal path dependencies between workspace crates.
 
@@ -42,7 +42,7 @@ token_store = "keychain" # "keychain" | "file"
 endpoint = "https://tasksmcp.googleapis.com/mcp/v1"
 # client_secret_path = "/path/to/client_secret.json"
 
-# Optional per-account overrides (account names match ASCII [a-zA-Z0-9_-]{1,64}).
+# Optional per-account overrides (account names match ASCII [a-z0-9_-]{1,64}).
 [providers.google.accounts.work]
 # endpoint = "https://tasksmcp.googleapis.com/mcp/v1"
 # client_secret_path = "/path/to/work_client_secret.json"
@@ -76,17 +76,19 @@ Omitting `account` on a Google endpoint defaults to `"default"`. Setting `accoun
 
 Every subcommand accepts the global `--config <PATH>` option:
 
-- `taskmesh init [--account <ACCOUNT>] [--client-secret <PATH>] [--force]`: creates directories and `config.toml`, and optionally imports Google OAuth client credentials into the token store.
+- `taskmesh init [--account <ACCOUNT>] [--client-secret <PATH>] [--force]`: creates directories and `config.toml`, and optionally imports Google OAuth client credentials into the token store (default account `default`).
 - `taskmesh auth login [--account <ACCOUNT>]`: runs interactive OAuth 2.0 PKCE login in the browser for the selected Google account profile (default `default`).
-- `taskmesh auth status [--account <ACCOUNT>]`: prints client credential and token status without printing secret values.
-- `taskmesh auth logout [--account <ACCOUNT>]`: deletes the stored OAuth token for the selected Google account profile.
-- `taskmesh lists [--account <ACCOUNT>]`: lists accessible Google Tasks lists and Apple Reminders lists.
+- `taskmesh auth status [--account <ACCOUNT>]`: prints client credential and token status without printing secret values (checks all configured accounts when `--account` is omitted).
+- `taskmesh auth logout [--account <ACCOUNT>]`: deletes only the stored OAuth token for the selected Google account profile (default `default`), leaving stored client credentials intact.
+- `taskmesh lists [--account <ACCOUNT>]`: lists accessible Google Tasks lists and Apple Reminders lists (queries all configured Google accounts when `--account` is omitted).
 - `taskmesh sync [--once] [--full] [--dry-run] [--allow-mass-delete] [--group <ID>]`: runs a single synchronization cycle.
 - `taskmesh daemon`: runs the reactive background synchronization daemon.
 - `taskmesh service install|uninstall|start|stop|status`: manages the macOS LaunchAgent plist (`io.github.tashimotor.taskmesh`).
-- `taskmesh service logs [--lines <LINES>]`: prints trailing lines from daemon log files (default `50`).
+- `taskmesh service logs [--lines <LINES>]`: prints trailing lines per daemon log file (default `50`).
 - `taskmesh status`: prints config and state DB paths, accounts, groups, recent sync runs, and LaunchAgent status.
 - `taskmesh doctor`: checks configuration, state DB, macOS signing, embedded `__TEXT,__info_plist`, token store, Google MCP connectivity, EventKit access, and optional subtask SQLite availability.
+
+Run `taskmesh sync --full` after replacing a synced list with a new list ID.
 
 ## Development commands
 

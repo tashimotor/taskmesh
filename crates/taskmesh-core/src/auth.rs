@@ -411,7 +411,7 @@ mod tests {
             &file_store as &dyn TokenStore,
             &mem_store as &dyn TokenStore,
         ] {
-            for bad in ["", "../escape", "a/b", "has space"] {
+            for bad in ["", "Work", "../escape", "a/b", "has space"] {
                 assert!(store.load_token(bad).is_err());
                 assert!(store.save_token(bad, &token).is_err());
                 assert!(store.delete_token(bad).is_err());

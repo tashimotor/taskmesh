@@ -202,8 +202,8 @@ mod tests {
             "google_oauth_token:default"
         );
         assert_eq!(
-            token_account_key("Work_01-acct").unwrap(),
-            "google_oauth_token:Work_01-acct"
+            token_account_key("work_01-acct").unwrap(),
+            "google_oauth_token:work_01-acct"
         );
         assert_eq!(
             client_account_key("personal").unwrap(),
@@ -213,7 +213,15 @@ mod tests {
 
     #[test]
     fn account_keys_reject_invalid_account_names() {
-        for bad in ["", "../escape", "a/b", "has space", "a.b", &"x".repeat(65)] {
+        for bad in [
+            "",
+            "Work",
+            "../escape",
+            "a/b",
+            "has space",
+            "a.b",
+            &"x".repeat(65),
+        ] {
             assert!(
                 matches!(token_account_key(bad), Err(TaskMeshError::Config(_))),
                 "expected config error for token key '{bad}'"

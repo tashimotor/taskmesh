@@ -39,7 +39,7 @@
         <li><strong>Multi-account Google support</strong>: Named profiles under <code>[providers.google.accounts.&lt;name&gt;]</code> isolate OAuth tokens and optional endpoint or client secret overrides across sync groups.</li>
         <li><strong>Exact due times and native notifications</strong>: Timed Google Tasks map to Apple Reminders due components and absolute EventKit alarms so macOS delivers native notifications.</li>
         <li><strong>Snooze rescheduling</strong>: When a reminder alarm is snoozed past its due timestamp, TaskMesh propagates the new schedule back to Google Tasks under <code>snooze_sync_mode = "reschedule"</code>, or keeps the snooze local with <code>"local_only"</code>.</li>
-        <li><strong>Completed history backfill</strong>: Incremental runs query completions since the group watermark via <code>completed_since</code>, and scheduled full runs reconcile both endpoints.</li>
+        <li><strong>Completed history backfill</strong>: Incremental runs query completions since the group completion watermark, and scheduled full runs reconcile both endpoints.</li>
         <li><strong>Optional subtask discovery</strong>: When EventKit omits parent relationships, TaskMesh can open Apple Reminders <code>Data-*.sqlite</code> stores in read-only mode to read subtask links, controlled by <code>providers.apple.subtasks_sqlite</code> (<code>auto</code>, <code>off</code>, or <code>required</code>).</li>
         <li><strong>Reactive macOS daemon</strong>: A LaunchAgent managed by <code>taskmesh service</code> combines periodic polling with EventKit change and system wake notifications.</li>
       </ul>

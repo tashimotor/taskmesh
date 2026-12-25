@@ -138,6 +138,9 @@ mod imp {
         }
 
         pub(super) fn stop(&mut self) {
+            let Some(thread) = self.thread.take() else {
+                return;
+            };
             self.shared.stop_requested.store(true, Ordering::Release);
             if let Ok(guard) = self.shared.handle.lock()
                 && let Some(handle) = guard.as_ref()
@@ -146,10 +149,8 @@ mod imp {
                 handle.run_loop.0.stop();
                 handle.run_loop.0.wake_up();
             }
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
-                tracing::debug!("stopped macOS notification watcher");
-            }
+            let _ = thread.join();
+            tracing::debug!("stopped macOS notification watcher");
         }
     }
 
