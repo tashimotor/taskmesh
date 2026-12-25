@@ -214,7 +214,7 @@ impl SyncEngine {
         };
 
         let existing_canonical = self.store.list_canonical_tasks(&group.id, true)?;
-        let active_group_size = existing_canonical
+        let mut active_group_size = existing_canonical
             .iter()
             .filter(|t| t.deleted_at.is_none())
             .count();
@@ -254,20 +254,96 @@ impl SyncEngine {
             )
             .await?;
 
-        // Pass 1: discover unlinked tasks and pair matching entries across endpoints before
-        // resolving parent IDs so subtasks created in the same cycle link cleanly.
-        let unlinked_groups = discover_unlinked_groups(group, &endpoints, &mut remote_to_canonical);
-
         let mut canonical_to_persist = BTreeSet::new();
         let mut bindings_to_upsert = Vec::new();
+        let mut stale_bindings_to_delete: Vec<(String, String)> = Vec::new();
         let mut local_tombstones: Vec<(String, Vec<String>)> = Vec::new();
+        let mut stale_tombstoned_ids = HashSet::new();
         let mut planned_writes = Vec::new();
         let mut planned_deletes = Vec::new();
         let mut target_remote_ids: HashMap<(usize, String), String> = HashMap::new();
         let mut delete_cleanup: HashMap<String, (Vec<String>, usize)> = HashMap::new();
         let mut newly_created_ids = HashSet::new();
 
-        // Pass 2: materialize canonical records and initial plans for newly discovered tasks.
+        // Detach bindings whose recorded list_id no longer matches the resolved container.
+        let mut detached_by_ep: BTreeMap<usize, Vec<(String, Option<String>)>> = BTreeMap::new();
+        let active_ids_snapshot: Vec<String> = canonical_map
+            .values()
+            .filter(|t| t.deleted_at.is_none())
+            .map(|t| t.id.clone())
+            .collect();
+        for canonical_id in active_ids_snapshot {
+            let mut detached_any = false;
+            for ep in &endpoints {
+                if !ep.list_exists {
+                    continue;
+                }
+                let stale = bindings_by_canonical
+                    .get(&canonical_id)
+                    .and_then(|m| m.get(&ep.provider_id))
+                    .filter(|b| b.list_id != ep.list_id)
+                    .cloned();
+                if let Some(binding) = stale {
+                    detached_any = true;
+                    remote_to_canonical.remove(&(
+                        binding.provider_id.clone(),
+                        binding.list_id.clone(),
+                        binding.remote_task_id.clone(),
+                    ));
+                    if let Some(map) = bindings_by_canonical.get_mut(&canonical_id) {
+                        map.remove(&ep.provider_id);
+                    }
+                    stale_bindings_to_delete.push((canonical_id.clone(), ep.provider_id.clone()));
+                    detached_by_ep
+                        .entry(ep.index)
+                        .or_default()
+                        .push((canonical_id.clone(), binding.content_hash));
+                    let message = format!(
+                        "detached stale binding for task '{}' on provider '{}': list changed from '{}' to '{}'",
+                        canonical_id, ep.provider_id, binding.list_id, ep.list_id
+                    );
+                    report.warnings.push(message.clone());
+                    self.emit(
+                        &mut report,
+                        SyncEvent::Warning {
+                            group_id: group.id.clone(),
+                            message,
+                        },
+                    );
+                }
+            }
+            if detached_any {
+                let remaining = bindings_by_canonical
+                    .get(&canonical_id)
+                    .map_or(0, HashMap::len);
+                if remaining == 0 {
+                    stale_tombstoned_ids.insert(canonical_id.clone());
+                    local_tombstones.push((canonical_id, Vec::new()));
+                    active_group_size = active_group_size.saturating_sub(1);
+                }
+            }
+        }
+
+        // Rebind unlinked tasks from a replacement list back to active tasks detached above
+        // when they share the same deduplication key.
+        rebind_detached_unlinked(
+            group,
+            &endpoints,
+            &canonical_map,
+            &stale_tombstoned_ids,
+            &detached_by_ep,
+            &mut bindings_by_canonical,
+            &mut remote_to_canonical,
+        );
+
+        // Pass 1: discover unlinked tasks and pair matching entries across endpoints before
+        // resolving parent IDs so subtasks created in the same cycle link cleanly.
+        let unlinked_groups = discover_unlinked_groups(group, &endpoints, &mut remote_to_canonical);
+
+        // Pass 2a: materialize canonical records for newly discovered tasks so cycle detection
+        // and parent resolution see the full active task graph.
+        let mut materialized_new: Vec<(String, Vec<(usize, RemoteTask)>)> =
+            Vec::with_capacity(unlinked_groups.len());
         for (canonical_id, matched) in unlinked_groups {
             newly_created_ids.insert(canonical_id.clone());
             let mut canonical = blank_canonical(&canonical_id, &group.id);
@@ -297,7 +373,18 @@ impl SyncEngine {
                 }
             }
             canonical_to_persist.insert(canonical_id.clone());
+            canonical_map.insert(canonical_id.clone(), canonical);
+            materialized_new.push((canonical_id, matched));
+        }
 
+        let broken_cycle_edges = find_cycle_breaking_nodes(&canonical_map, &stale_tombstoned_ids);
+
+        // Pass 2b: plan bindings and writes for newly discovered tasks.
+        for (canonical_id, matched) in materialized_new {
+            let canonical = canonical_map
+                .get(&canonical_id)
+                .expect("materialized canonical task must exist");
+            let in_cycle_break = broken_cycle_edges.contains(&canonical_id);
             let matched_by_ep: HashMap<usize, &RemoteTask> =
                 matched.iter().map(|(idx, rt)| (*idx, rt)).collect();
             for ep in &endpoints {
@@ -309,12 +396,16 @@ impl SyncEngine {
                     let observed_hash =
                         observed_projection_hash(rt, resolved_parent.as_deref(), ep);
                     let expected_parent = if ep.caps.subtasks_read && ep.caps.subtasks_write {
-                        canonical.parent_id.as_deref()
+                        if in_cycle_break {
+                            resolved_parent.as_deref()
+                        } else {
+                            canonical.parent_id.as_deref()
+                        }
                     } else {
                         resolved_parent.as_deref()
                     };
                     let expected_hash = expected_projection_hash(
-                        &canonical,
+                        canonical,
                         rt.recurrence.as_ref(),
                         expected_parent,
                         ep,
@@ -362,13 +453,16 @@ impl SyncEngine {
                     });
                 }
             }
-            canonical_map.insert(canonical_id, canonical);
         }
 
         // Pass 3: reconcile existing active canonical records.
         let existing_active_ids: Vec<String> = canonical_map
             .values()
-            .filter(|t| t.deleted_at.is_none() && !newly_created_ids.contains(&t.id))
+            .filter(|t| {
+                t.deleted_at.is_none()
+                    && !newly_created_ids.contains(&t.id)
+                    && !stale_tombstoned_ids.contains(&t.id)
+            })
             .map(|t| t.id.clone())
             .collect();
 
@@ -412,6 +506,7 @@ impl SyncEngine {
                                     changed,
                                     prev_binding_hash: b.content_hash.clone(),
                                     prev_binding_modified_at: b.remote_modified_at,
+                                    force_binding_upsert: b.last_synced_at.is_none(),
                                 });
                             }
                             Some(RemoteOutcome::Deleted { modified_at }) => {
@@ -432,12 +527,28 @@ impl SyncEngine {
 
             if !deleted.is_empty() && !changed_present.is_empty() {
                 report.conflicts += 1;
-                let (edit_wins, winner_provider_id) = resolve_delete_vs_edit(
+                let (edit_wins, winner_provider_id, delete_overridden) = resolve_delete_vs_edit(
                     self.config.sync.conflict_policy,
+                    self.config.sync.delete_policy,
                     &endpoints,
+                    &present,
                     &changed_present,
                     &deleted,
                 );
+                if delete_overridden {
+                    let message = format!(
+                        "deletion conflict for task '{}' resolved in favor of live edit '{}' because delete policy or capability blocks deletion",
+                        canonical_id, winner_provider_id
+                    );
+                    report.warnings.push(message.clone());
+                    self.emit(
+                        &mut report,
+                        SyncEvent::Warning {
+                            group_id: group.id.clone(),
+                            message,
+                        },
+                    );
+                }
                 self.emit(
                     &mut report,
                     SyncEvent::ConflictResolved {
@@ -460,6 +571,7 @@ impl SyncEngine {
                         &endpoints,
                         &present,
                         &unbound,
+                        &broken_cycle_edges,
                         &mut bindings_to_upsert,
                         &mut planned_writes,
                     );
@@ -568,6 +680,7 @@ impl SyncEngine {
                 &endpoints,
                 &present,
                 &unbound,
+                &broken_cycle_edges,
                 &mut bindings_to_upsert,
                 &mut planned_writes,
             );
@@ -599,8 +712,11 @@ impl SyncEngine {
             );
         }
 
-        // Pass 5: persist canonical changes and unchanged/source bindings.
+        // Pass 5: persist canonical changes, detach stale bindings, and save unchanged/source bindings.
         if !options.dry_run {
+            for (canonical_id, provider_id) in stale_bindings_to_delete {
+                self.store.delete_binding(&canonical_id, &provider_id)?;
+            }
             for id in &canonical_to_persist {
                 self.store.upsert_canonical_task(&canonical_map[id])?;
             }
@@ -625,8 +741,10 @@ impl SyncEngine {
             options.dry_run,
             &endpoints,
             &canonical_map,
+            &broken_cycle_edges,
             planned_writes,
             &mut target_remote_ids,
+            &mut remote_to_canonical,
             &mut report,
         )
         .await?;
@@ -800,8 +918,10 @@ impl SyncEngine {
         dry_run: bool,
         endpoints: &[EndpointCtx],
         canonical_map: &BTreeMap<String, CanonicalTask>,
+        broken_cycle_edges: &HashSet<String>,
         planned_writes: Vec<PlannedWrite>,
         target_remote_ids: &mut HashMap<(usize, String), String>,
+        remote_to_canonical: &mut HashMap<(String, String, String), String>,
         report: &mut GroupSyncReport,
     ) -> Result<()> {
         let mut by_endpoint: BTreeMap<usize, HashMap<String, WriteOp>> = BTreeMap::new();
@@ -815,14 +935,15 @@ impl SyncEngine {
         for (ep_idx, mut ops) in by_endpoint {
             let ep = &endpoints[ep_idx];
             let ids: Vec<String> = ops.keys().cloned().collect();
-            let ordered_ids = topological_sort(&ids, canonical_map);
+            let ordered_ids = topological_sort(&ids, canonical_map, broken_cycle_edges);
 
             for canonical_id in ordered_ids {
                 let op = ops.remove(&canonical_id).expect("write op must exist");
                 let canonical = canonical_map
                     .get(&canonical_id)
                     .expect("canonical task must exist");
-                let remote_parent_id = if ep.caps.subtasks_write {
+                let in_cycle_break = broken_cycle_edges.contains(&canonical_id);
+                let remote_parent_id = if ep.caps.subtasks_write && !in_cycle_break {
                     canonical
                         .parent_id
                         .as_deref()
@@ -845,16 +966,27 @@ impl SyncEngine {
                                     canonical.completed,
                                 )
                                 .await?;
-                            let expected_parent = if ep.caps.subtasks_read && ep.caps.subtasks_write
-                            {
-                                remote_parent_id.and(canonical.parent_id.as_deref())
-                            } else {
-                                None
-                            };
+                            target_remote_ids.insert(
+                                (ep.index, canonical_id.clone()),
+                                created.remote_id.clone(),
+                            );
+                            remote_to_canonical.insert(
+                                (
+                                    ep.provider_id.clone(),
+                                    ep.list_id.clone(),
+                                    created.remote_id.clone(),
+                                ),
+                                canonical_id.clone(),
+                            );
+                            let returned_parent = resolve_parent_id(
+                                ep,
+                                created.remote_parent_id.as_deref(),
+                                remote_to_canonical,
+                            );
                             let hash = expected_projection_hash(
                                 canonical,
                                 created.recurrence.as_ref(),
-                                expected_parent,
+                                returned_parent.as_deref(),
                                 ep,
                                 canonical.completed,
                             );
@@ -863,14 +995,12 @@ impl SyncEngine {
                                 canonical_id: canonical_id.clone(),
                                 provider_id: ep.provider_id.clone(),
                                 list_id: ep.list_id.clone(),
-                                remote_task_id: created.remote_id.clone(),
-                                remote_parent_id: created.remote_parent_id.clone(),
+                                remote_task_id: created.remote_id,
+                                remote_parent_id: created.remote_parent_id,
                                 content_hash: Some(hash),
                                 remote_modified_at: created.modified_at,
                                 last_synced_at: Some(Utc::now()),
                             })?;
-                            target_remote_ids
-                                .insert((ep.index, canonical_id.clone()), created.remote_id);
                         }
                         report.created += 1;
                         self.emit(
@@ -887,8 +1017,12 @@ impl SyncEngine {
                         prev_remote,
                         prev_resolved_parent,
                     } => {
-                        let expected_parent = if ep.caps.subtasks_read && ep.caps.subtasks_write {
-                            remote_parent_id.and(canonical.parent_id.as_deref())
+                        let desired_parent = if ep.caps.subtasks_read && ep.caps.subtasks_write {
+                            if in_cycle_break {
+                                prev_resolved_parent.as_deref()
+                            } else {
+                                remote_parent_id.and(canonical.parent_id.as_deref())
+                            }
                         } else {
                             prev_resolved_parent.as_deref()
                         };
@@ -901,7 +1035,7 @@ impl SyncEngine {
                         let expected_fields = expected_projection_hash(
                             canonical,
                             prev_remote.recurrence.as_ref(),
-                            expected_parent,
+                            desired_parent,
                             ep,
                             false,
                         );
@@ -918,6 +1052,8 @@ impl SyncEngine {
 
                         let mut last_modified = prev_remote.modified_at;
                         let mut last_remote_parent = prev_remote.remote_parent_id.clone();
+                        let mut last_resolved_parent = prev_resolved_parent;
+                        let mut last_recurrence = prev_remote.recurrence.clone();
 
                         if fields_differ {
                             if !dry_run {
@@ -933,6 +1069,32 @@ impl SyncEngine {
                                     .await?;
                                 last_modified = updated.modified_at.or(last_modified);
                                 last_remote_parent = updated.remote_parent_id;
+                                last_resolved_parent = resolve_parent_id(
+                                    ep,
+                                    last_remote_parent.as_deref(),
+                                    remote_to_canonical,
+                                );
+                                last_recurrence = updated.recurrence;
+                                // Persist the field update immediately with prev_remote.completed so a
+                                // blocked reopen or failing set_completed cannot leave a stale binding hash.
+                                let post_update_hash = expected_projection_hash(
+                                    canonical,
+                                    last_recurrence.as_ref(),
+                                    last_resolved_parent.as_deref(),
+                                    ep,
+                                    prev_remote.completed,
+                                );
+                                self.store.upsert_binding(&ProviderBinding {
+                                    group_id: group.id.clone(),
+                                    canonical_id: canonical_id.clone(),
+                                    provider_id: ep.provider_id.clone(),
+                                    list_id: ep.list_id.clone(),
+                                    remote_task_id: remote_task_id.clone(),
+                                    remote_parent_id: last_remote_parent.clone(),
+                                    content_hash: Some(post_update_hash),
+                                    remote_modified_at: last_modified,
+                                    last_synced_at: Some(Utc::now()),
+                                })?;
                             }
                             report.updated += 1;
                             self.emit(
@@ -970,6 +1132,24 @@ impl SyncEngine {
                                     )
                                     .await?;
                                 last_modified = completed_remote.modified_at.or(last_modified);
+                                let post_complete_hash = expected_projection_hash(
+                                    canonical,
+                                    last_recurrence.as_ref(),
+                                    last_resolved_parent.as_deref(),
+                                    ep,
+                                    canonical.completed,
+                                );
+                                self.store.upsert_binding(&ProviderBinding {
+                                    group_id: group.id.clone(),
+                                    canonical_id: canonical_id.clone(),
+                                    provider_id: ep.provider_id.clone(),
+                                    list_id: ep.list_id.clone(),
+                                    remote_task_id,
+                                    remote_parent_id: last_remote_parent,
+                                    content_hash: Some(post_complete_hash),
+                                    remote_modified_at: last_modified,
+                                    last_synced_at: Some(Utc::now()),
+                                })?;
                             }
                             if canonical.completed {
                                 report.completed += 1;
@@ -985,27 +1165,6 @@ impl SyncEngine {
                                     completed: canonical.completed,
                                 },
                             );
-                        }
-
-                        if !dry_run && !reopen_blocked {
-                            let hash = expected_projection_hash(
-                                canonical,
-                                prev_remote.recurrence.as_ref(),
-                                expected_parent,
-                                ep,
-                                canonical.completed,
-                            );
-                            self.store.upsert_binding(&ProviderBinding {
-                                group_id: group.id.clone(),
-                                canonical_id,
-                                provider_id: ep.provider_id.clone(),
-                                list_id: ep.list_id.clone(),
-                                remote_task_id,
-                                remote_parent_id: last_remote_parent,
-                                content_hash: Some(hash),
-                                remote_modified_at: last_modified,
-                                last_synced_at: Some(Utc::now()),
-                            })?;
                         }
                     }
                 }
@@ -1143,6 +1302,7 @@ struct PresentEndpoint {
     changed: bool,
     prev_binding_hash: Option<String>,
     prev_binding_modified_at: Option<DateTime<Utc>>,
+    force_binding_upsert: bool,
 }
 
 struct PlannedWrite {
@@ -1631,10 +1791,12 @@ fn apply_changed_merges(
 
 fn resolve_delete_vs_edit(
     policy: ConflictPolicy,
+    delete_policy: DeletePolicy,
     endpoints: &[EndpointCtx],
+    present: &[PresentEndpoint],
     changed_present: &[&PresentEndpoint],
     deleted: &[(usize, String, Option<DateTime<Utc>>)],
-) -> (bool, String) {
+) -> (bool, String, bool) {
     let best_edit = pick_edit_winner(policy, endpoints, changed_present);
     let best_delete = deleted
         .iter()
@@ -1644,7 +1806,7 @@ fn resolve_delete_vs_edit(
     let edit_ep = &endpoints[best_edit.ep_idx];
     let del_ep = &endpoints[best_delete.0];
 
-    let edit_wins = match policy {
+    let mut edit_wins = match policy {
         ConflictPolicy::NewestWins => {
             // Preserve modified data unless the deletion carries a strictly newer timestamp.
             match (best_delete.2, best_edit.remote.modified_at) {
@@ -1669,12 +1831,25 @@ fn resolve_delete_vs_edit(
         }
     };
 
+    let can_delete_surviving = present.iter().all(|pe| {
+        let target_ep = &endpoints[pe.ep_idx];
+        target_ep.caps.delete
+            && deleted.iter().any(|(src_idx, _, _)| {
+                delete_allowed(delete_policy, endpoints[*src_idx].kind, target_ep.kind)
+            })
+    });
+    let mut delete_overridden = false;
+    if !edit_wins && !can_delete_surviving {
+        edit_wins = true;
+        delete_overridden = true;
+    }
+
     let winner_provider_id = if edit_wins {
         edit_ep.provider_id.clone()
     } else {
         del_ep.provider_id.clone()
     };
-    (edit_wins, winner_provider_id)
+    (edit_wins, winner_provider_id, delete_overridden)
 }
 
 fn delete_allowed(policy: DeletePolicy, source: ProviderKind, target: ProviderKind) -> bool {
@@ -1703,13 +1878,19 @@ fn queue_present_and_unbound_writes(
     endpoints: &[EndpointCtx],
     present: &[PresentEndpoint],
     unbound: &[usize],
+    broken_cycle_edges: &HashSet<String>,
     bindings_to_upsert: &mut Vec<ProviderBinding>,
     planned_writes: &mut Vec<PlannedWrite>,
 ) {
+    let in_cycle_break = broken_cycle_edges.contains(&canonical.id);
     for pe in present {
         let ep = &endpoints[pe.ep_idx];
         let expected_parent = if ep.caps.subtasks_read && ep.caps.subtasks_write {
-            canonical.parent_id.as_deref()
+            if in_cycle_break {
+                pe.resolved_parent.as_deref()
+            } else {
+                canonical.parent_id.as_deref()
+            }
         } else {
             pe.resolved_parent.as_deref()
         };
@@ -1721,7 +1902,8 @@ fn queue_present_and_unbound_writes(
             canonical.completed,
         );
         if pe.observed_hash == expected_hash {
-            if pe.prev_binding_hash.as_deref() != Some(expected_hash.as_str())
+            if pe.force_binding_upsert
+                || pe.prev_binding_hash.as_deref() != Some(expected_hash.as_str())
                 || pe.prev_binding_modified_at != pe.remote.modified_at
             {
                 bindings_to_upsert.push(ProviderBinding {
@@ -1758,16 +1940,155 @@ fn queue_present_and_unbound_writes(
     }
 }
 
+/// Returns canonical IDs whose `parent_id` edge must be omitted to keep active tasks acyclic.
+fn find_cycle_breaking_nodes(
+    canonical_map: &BTreeMap<String, CanonicalTask>,
+    excluded_ids: &HashSet<String>,
+) -> HashSet<String> {
+    let mut accepted_parent: HashMap<&str, &str> = HashMap::new();
+    let mut broken = HashSet::new();
+
+    for (id, task) in canonical_map {
+        if task.deleted_at.is_some() || excluded_ids.contains(id) {
+            continue;
+        }
+        let Some(parent_id) = task.parent_id.as_deref() else {
+            continue;
+        };
+        if parent_id == id.as_str() {
+            broken.insert(id.clone());
+            continue;
+        }
+        let mut cur = Some(parent_id);
+        let mut creates_cycle = false;
+        while let Some(node) = cur {
+            if node == id.as_str() {
+                creates_cycle = true;
+                break;
+            }
+            cur = accepted_parent.get(node).copied();
+        }
+        if creates_cycle {
+            broken.insert(id.clone());
+        } else {
+            accepted_parent.insert(id.as_str(), parent_id);
+        }
+    }
+
+    broken
+}
+
+fn canonical_dedup_key(task: &CanonicalTask) -> DedupKey {
+    let (scheduled_date, scheduled_time) = match task.schedule {
+        TaskSchedule::Unscheduled => (None, None),
+        TaskSchedule::AllDay { date } => (Some(date), None),
+        TaskSchedule::Timed { date, time, .. } => {
+            let truncated =
+                NaiveTime::from_hms_opt(time.hour(), time.minute(), time.second()).unwrap_or(time);
+            (Some(date), Some(truncated))
+        }
+    };
+    DedupKey {
+        normalized_title: normalize_title(&task.title),
+        scheduled_date,
+        scheduled_time,
+        completed: task.completed,
+    }
+}
+
+fn rebind_detached_unlinked(
+    group: &SyncGroupConfig,
+    endpoints: &[EndpointCtx],
+    canonical_map: &BTreeMap<String, CanonicalTask>,
+    stale_tombstoned_ids: &HashSet<String>,
+    detached_by_ep: &BTreeMap<usize, Vec<(String, Option<String>)>>,
+    bindings_by_canonical: &mut HashMap<String, HashMap<String, ProviderBinding>>,
+    remote_to_canonical: &mut HashMap<(String, String, String), String>,
+) {
+    for (ep_idx, detached_entries) in detached_by_ep {
+        let ep = &endpoints[*ep_idx];
+        let mut candidates_by_key: BTreeMap<DedupKey, VecDeque<(String, Option<String>)>> =
+            BTreeMap::new();
+        for (canonical_id, prev_hash) in detached_entries {
+            if stale_tombstoned_ids.contains(canonical_id) {
+                continue;
+            }
+            if let Some(task) = canonical_map.get(canonical_id)
+                && task.deleted_at.is_none()
+            {
+                candidates_by_key
+                    .entry(canonical_dedup_key(task))
+                    .or_default()
+                    .push_back((canonical_id.clone(), prev_hash.clone()));
+            }
+        }
+
+        let mut unlinked: Vec<&RemoteTask> = ep
+            .observed
+            .values()
+            .filter_map(|outcome| match outcome {
+                RemoteOutcome::Present(rt) => Some(rt.as_ref()),
+                RemoteOutcome::Deleted { .. } => None,
+            })
+            .filter(|rt| {
+                !remote_to_canonical.contains_key(&(
+                    ep.provider_id.clone(),
+                    ep.list_id.clone(),
+                    rt.remote_id.clone(),
+                ))
+            })
+            .collect();
+        unlinked.sort_by(|a, b| a.remote_id.cmp(&b.remote_id));
+
+        for rt in unlinked {
+            let key = DedupKey::from_remote(rt);
+            if let Some(queue) = candidates_by_key.get_mut(&key)
+                && let Some((canonical_id, prev_hash)) = queue.pop_front()
+            {
+                remote_to_canonical.insert(
+                    (
+                        ep.provider_id.clone(),
+                        ep.list_id.clone(),
+                        rt.remote_id.clone(),
+                    ),
+                    canonical_id.clone(),
+                );
+                bindings_by_canonical
+                    .entry(canonical_id.clone())
+                    .or_default()
+                    .insert(
+                        ep.provider_id.clone(),
+                        ProviderBinding {
+                            group_id: group.id.clone(),
+                            canonical_id,
+                            provider_id: ep.provider_id.clone(),
+                            list_id: ep.list_id.clone(),
+                            remote_task_id: rt.remote_id.clone(),
+                            remote_parent_id: rt.remote_parent_id.clone(),
+                            content_hash: prev_hash,
+                            remote_modified_at: rt.modified_at,
+                            last_synced_at: None,
+                        },
+                    );
+            }
+        }
+    }
+}
+
 /// Orders task IDs so parents precede children, appending cyclic nodes in sorted order.
 fn topological_sort(
     ids: &[String],
     canonical_map: &BTreeMap<String, CanonicalTask>,
+    broken_cycle_edges: &HashSet<String>,
 ) -> Vec<String> {
     let batch: BTreeSet<String> = ids.iter().cloned().collect();
     let mut in_degree: HashMap<String, usize> = batch.iter().map(|id| (id.clone(), 0)).collect();
     let mut children: HashMap<String, Vec<String>> = HashMap::new();
 
     for id in &batch {
+        if broken_cycle_edges.contains(id) {
+            continue;
+        }
         if let Some(parent_id) = canonical_map.get(id).and_then(|t| t.parent_id.as_deref())
             && parent_id != id.as_str()
             && batch.contains(parent_id)
