@@ -1,0 +1,9 @@
+[package]
+name = "taskmesh-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "taskmesh"
+path = "src/main.rs"

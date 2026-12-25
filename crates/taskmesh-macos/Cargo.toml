@@ -1,0 +1,5 @@
+[package]
+name = "taskmesh-macos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

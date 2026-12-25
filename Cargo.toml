@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/taskmesh-core",
+    "crates/taskmesh-macos",
+    "crates/taskmesh-provider-google",
+    "crates/taskmesh-provider-apple",
+    "crates/taskmesh-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+taskmesh-core = { path = "crates/taskmesh-core" }
+taskmesh-macos = { path = "crates/taskmesh-macos" }
+taskmesh-provider-google = { path = "crates/taskmesh-provider-google" }
+taskmesh-provider-apple = { path = "crates/taskmesh-provider-apple" }
+
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.13", features = ["json", "form", "query"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-event-kit = "0.3"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+block2 = "0.6"
+security-framework = "3.7"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+uuid = { version = "1", features = ["v4", "serde"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+directories = "6"
+async-trait = "0.1"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.9"
+url = "2"
+open = "5"
