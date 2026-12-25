@@ -110,7 +110,7 @@ pub async fn run(
     store: StateStore,
     token_store: Arc<dyn TokenStore>,
 ) -> Result<()> {
-    let accounts = config.google_accounts();
+    let accounts = config.active_google_accounts(None)?;
     let poll_duration = Duration::from_secs(config.sync.poll_interval_secs.max(1));
     let full_sync_hours = config.sync.full_sync_interval_hours;
     let debounce_duration = Duration::from_millis(config.sync.debounce_ms);

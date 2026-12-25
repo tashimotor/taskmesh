@@ -1,6 +1,7 @@
 //! Command-line interface for TaskMesh.
 
 mod daemon;
+mod manage;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -15,7 +16,8 @@ use clap::{Parser, Subcommand};
 use directories::BaseDirs;
 use taskmesh_core::auth::{FileTokenStore, TokenStore};
 use taskmesh_core::config::{
-    AppConfig, DEFAULT_GOOGLE_ACCOUNT, TokenStoreKind, default_config_path, validate_account_name,
+    AppConfig, DEFAULT_GOOGLE_ACCOUNT, GoogleAccountConfig, SyncGroupConfig, TokenStoreKind,
+    default_config_path, validate_account_name,
 };
 use taskmesh_core::error::{Result, TaskMeshError};
 use taskmesh_core::provider::{ProviderKind, TaskProvider};
@@ -65,6 +67,28 @@ enum Commands {
         /// Overwrite an existing configuration file with defaults.
         #[arg(long)]
         force: bool,
+
+        /// Run without interactive prompts.
+        #[arg(long)]
+        non_interactive: bool,
+
+        /// Create an empty configuration with no default sync groups.
+        #[arg(long)]
+        empty: bool,
+    },
+
+    /// Manage Google account profiles and OAuth credentials.
+    #[command(alias = "accounts")]
+    Account {
+        #[command(subcommand)]
+        command: AccountCommand,
+    },
+
+    /// Manage sync groups linking task lists across providers.
+    #[command(aliases = ["links", "group", "groups"])]
+    Link {
+        #[command(subcommand)]
+        command: LinkCommand,
     },
 
     /// Manage Google OAuth credentials and tokens.
@@ -117,6 +141,83 @@ enum Commands {
 
     /// Check configuration, state database, signing, Info.plist, credentials, MCP, and EventKit.
     Doctor,
+}
+
+#[derive(Debug, Subcommand)]
+enum AccountCommand {
+    /// List configured Google account profiles and sync usage.
+    List,
+
+    /// Add a Google account profile and optionally import client credentials and authorize.
+    Add {
+        /// Google account profile label (ASCII [a-z0-9_-]{1,64}).
+        label: String,
+
+        /// Provider family (only 'google' requires account profiles and login).
+        #[arg(long, default_value = "google")]
+        provider: String,
+
+        /// Path to a Google OAuth client_secret.json file to import.
+        #[arg(long, value_name = "PATH")]
+        client_secret: Option<PathBuf>,
+
+        /// Store the imported client secret under this account label instead of shared 'default'.
+        #[arg(long, conflicts_with = "shared_client_secret")]
+        per_account_secret: bool,
+
+        /// Store the imported client secret in the shared 'default' slot, overwriting it if present.
+        #[arg(long, conflicts_with = "per_account_secret")]
+        shared_client_secret: bool,
+
+        /// Skip interactive browser OAuth login after adding the account.
+        #[arg(long)]
+        no_login: bool,
+    },
+
+    /// Remove a Google account profile and its OAuth token without deleting remote tasks.
+    Remove {
+        /// Google account profile label to remove.
+        label: String,
+
+        /// Provider family (only 'google' supports named account profiles).
+        #[arg(long, default_value = "google")]
+        provider: String,
+
+        /// Also delete stored OAuth client credentials (preserving shared 'default' if other accounts remain).
+        #[arg(long)]
+        purge_secrets: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LinkCommand {
+    /// List configured sync groups and their endpoints.
+    List,
+
+    /// Add a sync group linking two or more endpoints.
+    Add {
+        /// Explicit sync group ID (generated automatically from endpoints if omitted).
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+
+        /// Endpoint specification: 'apple:<list>' or 'google:<account>:<list>' (pass at least twice).
+        #[arg(long = "endpoint", value_name = "SPEC", required = true)]
+        endpoints: Vec<String>,
+
+        /// Sync only tasks with a due date or scheduled time.
+        #[arg(long)]
+        only_scheduled: bool,
+
+        /// Exclude completed tasks from synchronization.
+        #[arg(long)]
+        no_completed: bool,
+    },
+
+    /// Remove a sync group from config and local state without deleting remote tasks.
+    Remove {
+        /// Sync group ID to remove.
+        id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -223,7 +324,53 @@ async fn run_cli(cli: Cli) -> Result<()> {
             account,
             client_secret,
             force,
-        } => cmd_init(&paths, &account, client_secret.as_deref(), force),
+            non_interactive,
+            empty,
+        } => cmd_init(
+            &paths,
+            &account,
+            client_secret.as_deref(),
+            force,
+            non_interactive,
+            empty,
+        ),
+        Commands::Account { command } => match command {
+            AccountCommand::List => cmd_account_list(&paths),
+            AccountCommand::Add {
+                label,
+                provider,
+                client_secret,
+                per_account_secret,
+                shared_client_secret,
+                no_login,
+            } => {
+                cmd_account_add(
+                    &paths,
+                    &label,
+                    &provider,
+                    client_secret.as_deref(),
+                    per_account_secret,
+                    shared_client_secret,
+                    no_login,
+                )
+                .await
+            }
+            AccountCommand::Remove {
+                label,
+                provider,
+                purge_secrets,
+            } => cmd_account_remove(&paths, &label, &provider, purge_secrets),
+        },
+        Commands::Link { command } => match command {
+            LinkCommand::List => cmd_link_list(&paths),
+            LinkCommand::Add {
+                id,
+                endpoints,
+                only_scheduled,
+                no_completed,
+            } => cmd_link_add(&paths, id, &endpoints, only_scheduled, no_completed),
+            LinkCommand::Remove { id } => cmd_link_remove(&paths, &id),
+        },
         Commands::Auth { command } => match command {
             AuthCommand::Login { account } => cmd_auth_login(&paths, &account).await,
             AuthCommand::Status { account } => cmd_auth_status(&paths, account.as_deref()),
@@ -320,19 +467,49 @@ fn load_config(path: &Path) -> Result<AppConfig> {
     AppConfig::load_from_path(path)
 }
 
+fn resolve_secret_input_path(path: &Path) -> PathBuf {
+    if path.exists() {
+        return path.to_path_buf();
+    }
+    let home = BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    manage::sanitize_input_path(&path.to_string_lossy(), home.as_deref())
+}
+
+fn parse_google_only_provider(raw: &str, action: &str) -> Result<ProviderKind> {
+    let kind: ProviderKind = raw.trim().parse()?;
+    if kind == ProviderKind::Apple {
+        return Err(TaskMeshError::Config(format!(
+            "cannot {action} an Apple Reminders account: Reminders is a single local store and needs no account label or login (use 'taskmesh link add --endpoint apple:<list> ...' instead)"
+        )));
+    }
+    Ok(kind)
+}
+
 fn cmd_init(
     paths: &AppPaths,
     account: &str,
     client_secret: Option<&Path>,
     force: bool,
+    non_interactive: bool,
+    empty: bool,
 ) -> Result<()> {
+    let _ = non_interactive;
     validate_account_name(account)?;
     fs::create_dir_all(&paths.data_dir)?;
     fs::create_dir_all(&paths.log_dir)?;
 
     if !paths.config_path.exists() || force {
-        AppConfig::default().save_to_path(&paths.config_path)?;
-        println!("Wrote default config: {}", paths.config_path.display());
+        let initial = if empty {
+            AppConfig::empty()
+        } else {
+            AppConfig::default()
+        };
+        initial.save_to_path(&paths.config_path)?;
+        if empty {
+            println!("Wrote empty config: {}", paths.config_path.display());
+        } else {
+            println!("Wrote default config: {}", paths.config_path.display());
+        }
     } else {
         println!("Using existing config: {}", paths.config_path.display());
     }
@@ -340,7 +517,8 @@ fn cmd_init(
     let config = AppConfig::load_from_path(&paths.config_path)?;
 
     if let Some(secret_path) = client_secret {
-        let creds = load_client_secret_file(secret_path)?;
+        let resolved_path = resolve_secret_input_path(secret_path);
+        let creds = load_client_secret_file(&resolved_path)?;
         let token_store = select_token_store(config.security.token_store, &paths.data_dir)?;
         token_store.save_client_credentials(account, &creds)?;
         println!(
@@ -352,8 +530,266 @@ fn cmd_init(
     println!("Data directory: {}", paths.data_dir.display());
     println!("Log directory: {}", paths.log_dir.display());
     println!("Token store: {:?}", config.security.token_store);
-    println!("Next step: taskmesh auth login --account {account}");
+    if empty {
+        println!(
+            "Next step: taskmesh account add <label> --client-secret <path> (or taskmesh link add ...)"
+        );
+    } else {
+        println!("Next step: taskmesh auth login --account {account}");
+    }
     Ok(())
+}
+
+fn cmd_account_list(paths: &AppPaths) -> Result<()> {
+    let config = load_config(&paths.config_path)?;
+    let accounts = config.configured_google_accounts();
+    if accounts.is_empty() {
+        println!("No Google accounts configured.");
+        return Ok(());
+    }
+
+    let active: BTreeSet<String> = config.active_google_accounts(None)?.into_iter().collect();
+    let token_store = select_token_store(config.security.token_store, &paths.data_dir)?;
+
+    for account in accounts {
+        let has_profile = config.providers.google.accounts.contains_key(&account);
+        let in_groups = active.contains(&account);
+        let creds_status =
+            describe_client_credentials_status(&config, token_store.as_ref(), &account)?;
+        let token_status = if token_store.load_token(&account)?.is_some() {
+            "present"
+        } else {
+            "missing"
+        };
+        println!(
+            "account={account} provider=google profile={} active_in_groups={} client_credentials={creds_status} token={token_status}",
+            if has_profile { "yes" } else { "implicit" },
+            if in_groups { "yes" } else { "no" },
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_account_add(
+    paths: &AppPaths,
+    label: &str,
+    provider: &str,
+    client_secret: Option<&Path>,
+    per_account_secret: bool,
+    shared_client_secret: bool,
+    no_login: bool,
+) -> Result<()> {
+    parse_google_only_provider(provider, "add")?;
+    validate_account_name(label)?;
+
+    let mut config = manage::load_or_init_empty(&paths.config_path)?;
+    config.add_google_account(label, GoogleAccountConfig::default())?;
+
+    let token_store = select_token_store(config.security.token_store, &paths.data_dir)?;
+    let imported = if let Some(secret_path) = client_secret {
+        let resolved_path = resolve_secret_input_path(secret_path);
+        Some(manage::import_google_client_secret(
+            token_store.as_ref(),
+            label,
+            &resolved_path,
+            per_account_secret,
+            shared_client_secret,
+        )?)
+    } else {
+        None
+    };
+
+    fs::create_dir_all(&paths.data_dir)?;
+    config.save_to_path(&paths.config_path)?;
+    println!(
+        "Added Google account '{label}' to {}",
+        paths.config_path.display()
+    );
+    if let Some((slot, creds)) = imported {
+        println!(
+            "Imported OAuth client credentials into slot '{slot}' (client_id={})",
+            creds.client_id
+        );
+    }
+
+    if no_login {
+        println!("Next step: taskmesh auth login --account {label}");
+        return Ok(());
+    }
+
+    cmd_auth_login(paths, label).await
+}
+
+fn cmd_account_remove(
+    paths: &AppPaths,
+    label: &str,
+    provider: &str,
+    purge_secrets: bool,
+) -> Result<()> {
+    parse_google_only_provider(provider, "remove")?;
+    validate_account_name(label)?;
+
+    let mut config = load_config(&paths.config_path)?;
+    let token_store = select_token_store(config.security.token_store, &paths.data_dir)?;
+    let outcome = manage::remove_google_account_with_cleanup(
+        &mut config,
+        token_store.as_ref(),
+        label,
+        purge_secrets,
+    )?;
+    config.save_to_path(&paths.config_path)?;
+
+    println!(
+        "Removed Google account '{label}' from {} (remote Google Tasks data was not deleted)",
+        paths.config_path.display()
+    );
+    println!(
+        "OAuth token: {}",
+        if outcome.removed_token {
+            "removed"
+        } else {
+            "not present"
+        }
+    );
+    if purge_secrets {
+        if outcome.preserved_shared_default {
+            println!(
+                "Client credentials: preserved shared '{DEFAULT_GOOGLE_ACCOUNT}' credentials because other Google accounts remain configured"
+            );
+        } else if outcome.removed_client_credentials {
+            println!("Client credentials: removed");
+        } else {
+            println!("Client credentials: not present");
+        }
+    } else {
+        println!("Client credentials: kept (pass --purge-secrets to delete them)");
+    }
+    Ok(())
+}
+
+fn cmd_link_list(paths: &AppPaths) -> Result<()> {
+    let config = load_config(&paths.config_path)?;
+    if config.groups.is_empty() {
+        println!("No sync groups configured.");
+        return Ok(());
+    }
+    for group in &config.groups {
+        let endpoints: Vec<String> = group
+            .endpoints
+            .iter()
+            .map(manage::format_endpoint_label)
+            .collect();
+        println!(
+            "  - {} (only_scheduled={}, include_completed={}): {}",
+            group.id,
+            group.only_scheduled,
+            group.include_completed,
+            endpoints.join(" <-> ")
+        );
+        if let Some(warning) =
+            manage::is_same_kind_directional_delete_warning(group, config.sync.delete_policy)
+        {
+            println!("    warning: {warning}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_link_add(
+    paths: &AppPaths,
+    id: Option<String>,
+    endpoint_specs: &[String],
+    only_scheduled: bool,
+    no_completed: bool,
+) -> Result<()> {
+    let mut config = manage::load_or_init_empty(&paths.config_path)?;
+    let mut endpoints = Vec::with_capacity(endpoint_specs.len());
+    for spec in endpoint_specs {
+        let endpoint = manage::parse_endpoint_spec(spec)?;
+        if let Some(conflict) = manage::find_conflicting_group(&config, &endpoint, None) {
+            return Err(TaskMeshError::Config(format!(
+                "endpoint {} is already linked in group '{}'",
+                manage::format_endpoint_label(&endpoint),
+                conflict.id
+            )));
+        }
+        endpoints.push(endpoint);
+    }
+
+    if endpoints.len() < 2 {
+        return Err(TaskMeshError::Config(
+            "a sync group requires at least 2 --endpoint arguments".to_string(),
+        ));
+    }
+
+    let group_id = match id {
+        Some(explicit) => explicit.trim().to_string(),
+        None => {
+            let hint = format!("{}-{}", endpoints[0].list, endpoints[1].list);
+            config.suggest_group_id(&hint)
+        }
+    };
+
+    let group = SyncGroupConfig {
+        id: group_id,
+        only_scheduled,
+        include_completed: !no_completed,
+        endpoints,
+    };
+    let warning =
+        manage::is_same_kind_directional_delete_warning(&group, config.sync.delete_policy);
+    config.add_group(group.clone())?;
+    config.save_to_path(&paths.config_path)?;
+
+    let labels: Vec<String> = group
+        .endpoints
+        .iter()
+        .map(manage::format_endpoint_label)
+        .collect();
+    println!("Added sync group '{}' ({})", group.id, labels.join(" <-> "));
+    if let Some(warn) = warning {
+        eprintln!("warning: {warn}");
+    }
+    Ok(())
+}
+
+fn cmd_link_remove(paths: &AppPaths, id: &str) -> Result<()> {
+    let mut config = load_config(&paths.config_path)?;
+    let removed = config.remove_group(id)?;
+    config.save_to_path(&paths.config_path)?;
+
+    let removed_state = if paths.state_db_path.exists() {
+        StateStore::open(&paths.state_db_path)?.delete_group(&removed.id)?
+    } else {
+        false
+    };
+
+    println!(
+        "Removed sync group '{}' from {} (local_state_deleted={removed_state}; remote tasks were not deleted)",
+        removed.id,
+        paths.config_path.display()
+    );
+    Ok(())
+}
+
+fn describe_client_credentials_status(
+    config: &AppConfig,
+    token_store: &dyn TokenStore,
+    account: &str,
+) -> Result<String> {
+    let effective = config.providers.google.effective_account(account);
+    let direct_creds = token_store.load_client_credentials(account)?;
+    if direct_creds.is_some() {
+        Ok("present (stored)".to_string())
+    } else if resolve_client_credentials(account, token_store, &effective, |key| {
+        std::env::var(key).ok()
+    })
+    .is_ok()
+    {
+        Ok("present (fallback)".to_string())
+    } else {
+        Ok("missing".to_string())
+    }
 }
 
 async fn cmd_auth_login(paths: &AppPaths, account: &str) -> Result<()> {
@@ -406,23 +842,17 @@ fn cmd_auth_status(paths: &AppPaths, account_filter: Option<&str>) -> Result<()>
             validate_account_name(account)?;
             vec![account.to_string()]
         }
-        None => config.google_accounts(),
+        None => config.configured_google_accounts(),
     };
 
+    if accounts.is_empty() {
+        println!("No Google accounts configured.");
+        return Ok(());
+    }
+
     for account in accounts {
-        let effective = config.providers.google.effective_account(&account);
-        let direct_creds = token_store.load_client_credentials(&account)?;
-        let creds_status = if direct_creds.is_some() {
-            "present (stored)".to_string()
-        } else if resolve_client_credentials(&account, token_store.as_ref(), &effective, |key| {
-            std::env::var(key).ok()
-        })
-        .is_ok()
-        {
-            "present (fallback)".to_string()
-        } else {
-            "missing".to_string()
-        };
+        let creds_status =
+            describe_client_credentials_status(&config, token_store.as_ref(), &account)?;
 
         let token = token_store.load_token(&account)?;
         match token {
@@ -492,15 +922,19 @@ async fn cmd_lists(paths: &AppPaths, account_filter: Option<&str>) -> Result<()>
     }
 
     println!("Apple Reminders:");
-    let apple = AppleRemindersProvider::new(
-        config.providers.apple.subtasks_sqlite,
-        config.sync.snooze_sync_mode,
-    );
-    match apple.list_containers().await {
-        Ok(lists) => print_container_list(&lists),
-        Err(err) => {
-            eprintln!("  error: {err}");
-            had_error = true;
+    if !config.uses_provider(ProviderKind::Apple) && !config.groups.is_empty() {
+        println!("  (skipped: no configured sync group uses Apple Reminders)");
+    } else {
+        let apple = AppleRemindersProvider::new(
+            config.providers.apple.subtasks_sqlite,
+            config.sync.snooze_sync_mode,
+        );
+        match apple.list_containers().await {
+            Ok(lists) => print_container_list(&lists),
+            Err(err) => {
+                eprintln!("  error: {err}");
+                had_error = true;
+            }
         }
     }
 
@@ -539,7 +973,7 @@ async fn cmd_sync(
     group_filter: Option<String>,
 ) -> Result<()> {
     let config = load_config(&paths.config_path)?;
-    let accounts = google_accounts_for_sync(&config, group_filter.as_deref())?;
+    let accounts = config.active_google_accounts(group_filter.as_deref())?;
     let token_store = select_token_store(config.security.token_store, &paths.data_dir)?;
     let store = open_state_store_for_sync(&paths.state_db_path, dry_run)?;
     let bundle = daemon::build_providers_for_accounts(&config, &accounts, token_store)?;
@@ -712,21 +1146,30 @@ fn cmd_status(paths: &AppPaths, explicit_config: Option<&Path>) -> Result<()> {
     if paths.config_path.exists() {
         match AppConfig::load_from_path(&paths.config_path) {
             Ok(config) => {
-                println!("Google accounts: {}", config.google_accounts().join(", "));
-                println!("Groups:");
-                for group in &config.groups {
-                    let endpoints: Vec<String> = group
-                        .endpoints
-                        .iter()
-                        .map(|ep| format!("{}[{}]", ep.provider_instance_id(), ep.list))
-                        .collect();
-                    println!(
-                        "  - {} (only_scheduled={}, include_completed={}): {}",
-                        group.id,
-                        group.only_scheduled,
-                        group.include_completed,
-                        endpoints.join(" <-> ")
-                    );
+                let accounts = config.configured_google_accounts();
+                if accounts.is_empty() {
+                    println!("Google accounts: (none)");
+                } else {
+                    println!("Google accounts: {}", accounts.join(", "));
+                }
+                if config.groups.is_empty() {
+                    println!("Groups: (none)");
+                } else {
+                    println!("Groups:");
+                    for group in &config.groups {
+                        let endpoints: Vec<String> = group
+                            .endpoints
+                            .iter()
+                            .map(manage::format_endpoint_label)
+                            .collect();
+                        println!(
+                            "  - {} (only_scheduled={}, include_completed={}): {}",
+                            group.id,
+                            group.only_scheduled,
+                            group.include_completed,
+                            endpoints.join(" <-> ")
+                        );
+                    }
                 }
             }
             Err(err) => {
@@ -877,7 +1320,29 @@ async fn cmd_doctor(paths: &AppPaths) -> Result<()> {
         }
     };
 
-    for account in config.google_accounts() {
+    for group in &config.groups {
+        if let Some(warning) =
+            manage::is_same_kind_directional_delete_warning(group, config.sync.delete_policy)
+        {
+            println!("[WARN] {warning}");
+        }
+    }
+
+    let configured_accounts = config.configured_google_accounts();
+    let active_accounts: BTreeSet<String> =
+        config.active_google_accounts(None)?.into_iter().collect();
+    if configured_accounts.is_empty() {
+        println!("[WARN] No Google accounts configured");
+    }
+
+    for account in configured_accounts {
+        let is_active = active_accounts.contains(&account);
+        let missing_tag = if is_active { "[FAIL]" } else { "[WARN]" };
+        let inactive_note = if is_active {
+            ""
+        } else {
+            " (not referenced by any group)"
+        };
         let effective = config.providers.google.effective_account(&account);
         let creds_ok =
             match resolve_client_credentials(&account, token_store.as_ref(), &effective, |key| {
@@ -891,8 +1356,12 @@ async fn cmd_doctor(paths: &AppPaths) -> Result<()> {
                     true
                 }
                 Err(err) => {
-                    println!("[FAIL] Google ({account}) client credentials: {err}");
-                    failures += 1;
+                    println!(
+                        "{missing_tag} Google ({account}) client credentials{inactive_note}: {err}"
+                    );
+                    if is_active {
+                        failures += 1;
+                    }
                     false
                 }
             };
@@ -919,9 +1388,11 @@ async fn cmd_doctor(paths: &AppPaths) -> Result<()> {
             }
             Ok(None) => {
                 println!(
-                    "[FAIL] Google ({account}) token missing (run 'taskmesh auth login --account {account}')"
+                    "{missing_tag} Google ({account}) token missing{inactive_note} (run 'taskmesh auth login --account {account}')"
                 );
-                failures += 1;
+                if is_active {
+                    failures += 1;
+                }
                 false
             }
             Err(err) => {
@@ -956,41 +1427,62 @@ async fn cmd_doctor(paths: &AppPaths) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         use taskmesh_core::config::SubtasksSqliteMode;
-        use taskmesh_provider_apple::probe_subtasks_available;
+        use taskmesh_provider_apple::{SubtasksProbeStatus, probe_subtasks_status};
 
-        let apple = AppleRemindersProvider::new(
-            config.providers.apple.subtasks_sqlite,
-            config.sync.snooze_sync_mode,
-        );
-        match apple.list_containers().await {
-            Ok(lists) => {
-                println!("[OK] Apple Reminders accessible ({} lists)", lists.len());
-            }
-            Err(err) => {
-                println!("[FAIL] Apple Reminders access failed: {err}");
-                failures += 1;
-            }
-        }
-
-        match config.providers.apple.subtasks_sqlite {
-            SubtasksSqliteMode::Off => {
-                println!("[OK] Apple subtasks SQLite disabled by config");
-            }
-            SubtasksSqliteMode::Auto => {
-                if probe_subtasks_available(None) {
-                    println!("[OK] Apple subtasks SQLite store readable");
-                } else {
-                    println!(
-                        "[WARN] Apple subtasks SQLite store unavailable (falling back to flat mode)"
-                    );
+        if !config.uses_provider(ProviderKind::Apple) {
+            println!("[OK] Apple Reminders not used by any configured group (skipped)");
+        } else {
+            let apple = AppleRemindersProvider::new(
+                config.providers.apple.subtasks_sqlite,
+                config.sync.snooze_sync_mode,
+            );
+            match apple.list_containers().await {
+                Ok(lists) => {
+                    println!("[OK] Apple Reminders accessible ({} lists)", lists.len());
+                }
+                Err(err) => {
+                    println!("[FAIL] Apple Reminders access failed: {err}");
+                    failures += 1;
                 }
             }
-            SubtasksSqliteMode::Required => {
-                if probe_subtasks_available(None) {
-                    println!("[OK] Apple subtasks SQLite store readable");
-                } else {
-                    println!("[FAIL] Apple subtasks SQLite store unavailable (mode=required)");
-                    failures += 1;
+
+            match config.providers.apple.subtasks_sqlite {
+                SubtasksSqliteMode::Off => {
+                    println!("[OK] Apple subtasks SQLite disabled by config");
+                }
+                mode @ (SubtasksSqliteMode::Auto | SubtasksSqliteMode::Required) => {
+                    let is_required = mode == SubtasksSqliteMode::Required;
+                    match probe_subtasks_status(None) {
+                        SubtasksProbeStatus::Available { readable_dbs } => {
+                            println!(
+                                "[OK] Apple subtasks SQLite store readable ({readable_dbs} database(s))"
+                            );
+                        }
+                        SubtasksProbeStatus::PermissionDenied { path, detail } => {
+                            let level = if is_required { "[FAIL]" } else { "[WARN]" };
+                            println!(
+                                "{level} Apple subtasks SQLite permission denied for '{}': {detail}. macOS TCC checks Full Disk Access for your terminal app when running the CLI, and for the taskmesh binary when running under LaunchAgent.",
+                                path.display()
+                            );
+                            if is_required {
+                                failures += 1;
+                            }
+                        }
+                        SubtasksProbeStatus::Unavailable { detail } => {
+                            let level = if is_required { "[FAIL]" } else { "[WARN]" };
+                            let suffix = if is_required {
+                                " (mode=required)"
+                            } else {
+                                " (falling back to flat mode)"
+                            };
+                            println!(
+                                "{level} Apple subtasks SQLite store unavailable{suffix}: {detail}"
+                            );
+                            if is_required {
+                                failures += 1;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1006,70 +1498,42 @@ async fn cmd_doctor(paths: &AppPaths) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn check_macos_binary(failures: &mut usize) {
-    use std::process::Command;
+    use taskmesh_macos::permissions::{
+        BinarySigningStatus, has_embedded_info_plist, inspect_binary_signing,
+    };
 
     let Ok(exe) = std::env::current_exe() else {
         println!("[WARN] Could not determine current executable path");
         return;
     };
 
-    match Command::new("codesign").args(["-dv"]).arg(&exe).output() {
-        Ok(output) if output.status.success() => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("Signature=adhoc") {
-                println!("[WARN] Binary is ad-hoc signed: {}", exe.display());
-            } else {
-                println!("[OK] Binary is code-signed: {}", exe.display());
-            }
+    match inspect_binary_signing(&exe) {
+        BinarySigningStatus::Signed { summary } => {
+            println!("[OK] Binary is code-signed ({summary}): {}", exe.display());
         }
-        Ok(_) => {
+        BinarySigningStatus::AdHoc => {
+            println!("[WARN] Binary is ad-hoc signed: {}", exe.display());
+        }
+        BinarySigningStatus::Unsigned => {
             println!("[WARN] Binary is not code-signed: {}", exe.display());
         }
-        Err(err) => {
-            println!("[WARN] Could not run codesign: {err}");
+        BinarySigningStatus::Unknown(detail) => {
+            println!("[WARN] Could not verify code signature ({detail})");
         }
     }
 
-    match Command::new("otool")
-        .args(["-s", "__TEXT", "__info_plist"])
-        .arg(&exe)
-        .output()
-    {
-        Ok(output) if output.status.success() => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if stdout.contains("(__TEXT,__info_plist)") {
-                println!("[OK] Embedded __TEXT,__info_plist section present");
-            } else {
-                println!("[FAIL] Missing embedded __TEXT,__info_plist section");
-                *failures += 1;
-            }
+    match has_embedded_info_plist(&exe) {
+        Ok(true) => {
+            println!("[OK] Embedded __TEXT,__info_plist section present");
         }
-        Ok(_) => {
+        Ok(false) => {
             println!("[FAIL] Missing embedded __TEXT,__info_plist section");
             *failures += 1;
         }
         Err(err) => {
-            println!("[WARN] Could not run otool: {err}");
+            println!("[WARN] Could not inspect embedded __TEXT,__info_plist: {err}");
         }
     }
-}
-
-fn google_accounts_for_sync(config: &AppConfig, group_filter: Option<&str>) -> Result<Vec<String>> {
-    let Some(filter) = group_filter else {
-        return Ok(config.google_accounts());
-    };
-    let group = config
-        .groups
-        .iter()
-        .find(|g| g.id == filter)
-        .ok_or_else(|| TaskMeshError::NotFound(format!("sync group '{filter}'")))?;
-    let accounts: BTreeSet<String> = group
-        .endpoints
-        .iter()
-        .filter(|ep| ep.provider == ProviderKind::Google)
-        .map(|ep| ep.account_name().to_string())
-        .collect();
-    Ok(accounts.into_iter().collect())
 }
 
 fn latest_daily_log_file(log_dir: &Path) -> Option<PathBuf> {
@@ -1119,6 +1583,8 @@ mod tests {
             "--client-secret",
             "/tmp/cs.json",
             "--force",
+            "--non-interactive",
+            "--empty",
         ])
         .unwrap();
         assert_eq!(init.config, Some(PathBuf::from("/tmp/custom.toml")));
@@ -1127,8 +1593,142 @@ mod tests {
             Commands::Init {
                 account,
                 client_secret: Some(_),
-                force: true
+                force: true,
+                non_interactive: true,
+                empty: true,
             } if account == "work"
+        ));
+
+        for alias in ["account", "accounts"] {
+            assert!(matches!(
+                Cli::try_parse_from(["taskmesh", alias, "list"])
+                    .unwrap()
+                    .command,
+                Commands::Account {
+                    command: AccountCommand::List
+                }
+            ));
+        }
+        let account_add = Cli::try_parse_from([
+            "taskmesh",
+            "account",
+            "add",
+            "work",
+            "--provider",
+            "google",
+            "--client-secret",
+            "/tmp/cs.json",
+            "--per-account-secret",
+            "--no-login",
+        ])
+        .unwrap();
+        assert!(matches!(
+            account_add.command,
+            Commands::Account {
+                command: AccountCommand::Add {
+                    label,
+                    provider,
+                    client_secret: Some(_),
+                    per_account_secret: true,
+                    shared_client_secret: false,
+                    no_login: true,
+                }
+            } if label == "work" && provider == "google"
+        ));
+        let account_add_shared = Cli::try_parse_from([
+            "taskmesh",
+            "account",
+            "add",
+            "personal",
+            "--client-secret",
+            "/tmp/cs.json",
+            "--shared-client-secret",
+        ])
+        .unwrap();
+        assert!(matches!(
+            account_add_shared.command,
+            Commands::Account {
+                command: AccountCommand::Add {
+                    shared_client_secret: true,
+                    per_account_secret: false,
+                    no_login: false,
+                    ..
+                }
+            }
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "taskmesh",
+                "account",
+                "add",
+                "personal",
+                "--per-account-secret",
+                "--shared-client-secret",
+            ])
+            .is_err()
+        );
+        let account_remove = Cli::try_parse_from([
+            "taskmesh",
+            "account",
+            "remove",
+            "work",
+            "--provider",
+            "google",
+            "--purge-secrets",
+        ])
+        .unwrap();
+        assert!(matches!(
+            account_remove.command,
+            Commands::Account {
+                command: AccountCommand::Remove {
+                    label,
+                    provider,
+                    purge_secrets: true,
+                }
+            } if label == "work" && provider == "google"
+        ));
+
+        for alias in ["link", "links", "group", "groups"] {
+            assert!(matches!(
+                Cli::try_parse_from(["taskmesh", alias, "list"])
+                    .unwrap()
+                    .command,
+                Commands::Link {
+                    command: LinkCommand::List
+                }
+            ));
+        }
+        let link_add = Cli::try_parse_from([
+            "taskmesh",
+            "link",
+            "add",
+            "--id",
+            "work-sync",
+            "--endpoint",
+            "google:work:Work",
+            "--endpoint",
+            "apple:Work",
+            "--only-scheduled",
+            "--no-completed",
+        ])
+        .unwrap();
+        assert!(matches!(
+            link_add.command,
+            Commands::Link {
+                command: LinkCommand::Add {
+                    id: Some(id),
+                    endpoints,
+                    only_scheduled: true,
+                    no_completed: true,
+                }
+            } if id == "work-sync" && endpoints == vec!["google:work:Work", "apple:Work"]
+        ));
+        let link_remove = Cli::try_parse_from(["taskmesh", "link", "remove", "work-sync"]).unwrap();
+        assert!(matches!(
+            link_remove.command,
+            Commands::Link {
+                command: LinkCommand::Remove { id }
+            } if id == "work-sync"
         ));
 
         let login = Cli::try_parse_from(["taskmesh", "auth", "login", "--account", "p"]).unwrap();
@@ -1285,14 +1885,14 @@ mod tests {
         };
 
         assert_eq!(
-            google_accounts_for_sync(&config, None).unwrap(),
+            config.active_google_accounts(None).unwrap(),
             vec!["personal".to_string(), "work".to_string()]
         );
         assert_eq!(
-            google_accounts_for_sync(&config, Some("work")).unwrap(),
+            config.active_google_accounts(Some("work")).unwrap(),
             vec!["work".to_string()]
         );
-        assert!(google_accounts_for_sync(&config, Some("missing")).is_err());
+        assert!(config.active_google_accounts(Some("missing")).is_err());
     }
 
     #[test]
@@ -1321,5 +1921,63 @@ mod tests {
         assert_eq!(store.schema_version().unwrap(), 2);
         assert!(!db_path.exists());
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn account_provider_guard_rejects_apple() {
+        let err = parse_google_only_provider("apple", "add")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Apple Reminders"));
+        assert!(parse_google_only_provider("google", "add").is_ok());
+        assert!(parse_google_only_provider("todoist", "add").is_err());
+    }
+
+    #[test]
+    fn init_empty_auth_status_and_link_lifecycle_work_without_prompts() {
+        let dir = std::env::temp_dir().join(format!(
+            "taskmesh-cli-lifecycle-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = AppPaths {
+            config_path: dir.join("config.toml"),
+            data_dir: dir.join("data"),
+            state_db_path: dir.join("data").join("state.sqlite3"),
+            log_dir: dir.join("logs"),
+        };
+
+        cmd_init(&paths, DEFAULT_GOOGLE_ACCOUNT, None, false, true, true).unwrap();
+        let mut cfg = AppConfig::load_from_path(&paths.config_path).unwrap();
+        assert!(cfg.groups.is_empty());
+        cfg.security.token_store = TokenStoreKind::File;
+        cfg.save_to_path(&paths.config_path).unwrap();
+
+        cmd_auth_status(&paths, None).unwrap();
+
+        let endpoints = vec![
+            "google:personal:~default".to_string(),
+            "apple:Personal".to_string(),
+        ];
+        cmd_link_add(&paths, Some("p-sync".to_string()), &endpoints, true, true).unwrap();
+        let after_add = AppConfig::load_from_path(&paths.config_path).unwrap();
+        assert_eq!(after_add.groups.len(), 1);
+        assert_eq!(after_add.groups[0].id, "p-sync");
+        assert!(after_add.groups[0].only_scheduled);
+        assert!(!after_add.groups[0].include_completed);
+
+        let store = StateStore::open(&paths.state_db_path).unwrap();
+        store.ensure_group("p-sync").unwrap();
+        drop(store);
+
+        cmd_link_remove(&paths, "p-sync").unwrap();
+        let after_remove = AppConfig::load_from_path(&paths.config_path).unwrap();
+        assert!(after_remove.groups.is_empty());
+        let store = StateStore::open(&paths.state_db_path).unwrap();
+        assert!(store.get_group_state("p-sync").unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
