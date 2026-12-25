@@ -1,6 +1,7 @@
 //! Command-line interface for TaskMesh.
 
 mod daemon;
+mod dashboard;
 mod manage;
 
 use std::collections::BTreeSet;
@@ -34,7 +35,6 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 const OAUTH_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
-const STATUS_RECENT_RUNS_LIMIT: usize = 5;
 const APP_LOG_PREFIX: &str = "taskmesh.log";
 
 #[derive(Debug, Parser)]
@@ -265,11 +265,11 @@ enum ServiceCommand {
 }
 
 #[derive(Debug, Clone)]
-struct AppPaths {
-    config_path: PathBuf,
-    data_dir: PathBuf,
-    state_db_path: PathBuf,
-    log_dir: PathBuf,
+pub(crate) struct AppPaths {
+    pub(crate) config_path: PathBuf,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) state_db_path: PathBuf,
+    pub(crate) log_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -437,7 +437,10 @@ fn init_daemon_logging(log_dir: &Path) -> Result<WorkerGuard> {
     Ok(guard)
 }
 
-fn select_token_store(kind: TokenStoreKind, data_dir: &Path) -> Result<Arc<dyn TokenStore>> {
+pub(crate) fn select_token_store(
+    kind: TokenStoreKind,
+    data_dir: &Path,
+) -> Result<Arc<dyn TokenStore>> {
     match kind {
         TokenStoreKind::Keychain => {
             #[cfg(target_os = "macos")]
@@ -1035,7 +1038,9 @@ fn make_absolute_path(path: &Path) -> Result<PathBuf> {
     Ok(fs::canonicalize(&joined).unwrap_or(joined))
 }
 
-fn build_launch_agent_config(explicit_config: Option<&Path>) -> Result<LaunchAgentConfig> {
+pub(crate) fn build_launch_agent_config(
+    explicit_config: Option<&Path>,
+) -> Result<LaunchAgentConfig> {
     let program_path = std::env::current_exe()?;
     let config_path = explicit_config.map(make_absolute_path).transpose()?;
     LaunchAgentConfig::default_for_user(program_path, config_path)
@@ -1124,10 +1129,13 @@ fn cmd_service_logs(log_dir: &Path, lines: usize) -> Result<()> {
 }
 
 fn cmd_status(paths: &AppPaths, explicit_config: Option<&Path>) -> Result<()> {
+    let snapshot = dashboard::collect_snapshot(paths, explicit_config);
+    print!("{}", dashboard::format_dashboard(&snapshot));
+    println!();
     println!(
         "Config: {} ({})",
-        paths.config_path.display(),
-        if paths.config_path.exists() {
+        snapshot.config_path.display(),
+        if snapshot.config_exists {
             "exists"
         } else {
             "missing"
@@ -1135,59 +1143,21 @@ fn cmd_status(paths: &AppPaths, explicit_config: Option<&Path>) -> Result<()> {
     );
     println!(
         "State DB: {} ({})",
-        paths.state_db_path.display(),
-        if paths.state_db_path.exists() {
+        snapshot.state_db_path.display(),
+        if snapshot.state_db_exists {
             "exists"
         } else {
             "missing"
         }
     );
 
-    if paths.config_path.exists() {
-        match AppConfig::load_from_path(&paths.config_path) {
-            Ok(config) => {
-                let accounts = config.configured_google_accounts();
-                if accounts.is_empty() {
-                    println!("Google accounts: (none)");
-                } else {
-                    println!("Google accounts: {}", accounts.join(", "));
-                }
-                if config.groups.is_empty() {
-                    println!("Groups: (none)");
-                } else {
-                    println!("Groups:");
-                    for group in &config.groups {
-                        let endpoints: Vec<String> = group
-                            .endpoints
-                            .iter()
-                            .map(manage::format_endpoint_label)
-                            .collect();
-                        println!(
-                            "  - {} (only_scheduled={}, include_completed={}): {}",
-                            group.id,
-                            group.only_scheduled,
-                            group.include_completed,
-                            endpoints.join(" <-> ")
-                        );
-                    }
-                }
-            }
-            Err(err) => {
-                println!("Config error: {err}");
-            }
-        }
-    }
-
-    if paths.state_db_path.exists() {
-        match StateStore::open(&paths.state_db_path)
-            .and_then(|store| store.list_recent_sync_runs(STATUS_RECENT_RUNS_LIMIT))
-        {
-            Ok(runs) if runs.is_empty() => {
+    if snapshot.state_db_exists {
+        if snapshot.state_db_error.is_none() {
+            if snapshot.recent_runs.is_empty() {
                 println!("Recent sync runs: (none)");
-            }
-            Ok(runs) => {
+            } else {
                 println!("Recent sync runs:");
-                for run in runs {
+                for run in &snapshot.recent_runs {
                     let started = run.started_at.to_rfc3339_opts(SecondsFormat::Secs, true);
                     let outcome = if run.success { "ok" } else { "failed" };
                     let mode = if run.dry_run { " dry-run" } else { "" };
@@ -1202,37 +1172,14 @@ fn cmd_status(paths: &AppPaths, explicit_config: Option<&Path>) -> Result<()> {
                         run.conflicts,
                         run.skipped
                     );
-                    if let Some(err) = run.error_message {
+                    if let Some(err) = &run.error_message {
                         println!("    error: {err}");
                     }
                 }
             }
-            Err(err) => {
-                println!("State DB error: {err}");
-            }
         }
     } else {
         println!("Recent sync runs: state database not initialized yet");
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        match build_launch_agent_config(explicit_config).and_then(|cfg| launchd::status(&cfg)) {
-            Ok(status) => {
-                println!(
-                    "Service ({}): installed={} loaded={}",
-                    status.label, status.installed, status.loaded
-                );
-            }
-            Err(err) => {
-                println!("Service status error: {err}");
-            }
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = explicit_config;
-        println!("Service: launchd unavailable on this platform");
     }
 
     Ok(())
