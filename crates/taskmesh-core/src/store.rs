@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use crate::error::{Result, TaskMeshError};
 use crate::model::{CanonicalTask, RecurrenceRule, SyncReport, TaskSchedule, TriggerKind};
@@ -218,6 +218,20 @@ impl StateStore {
         Self::init(conn)
     }
 
+    /// Opens an existing SQLite database in read-only mode without migrating or changing journal mode.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        let version = query_schema_version(&conn)?;
+        ensure_supported_schema_version(version)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
     /// Opens an in-memory SQLite database and applies migrations.
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
@@ -245,12 +259,7 @@ impl StateStore {
     /// Returns the highest applied migration version.
     pub fn schema_version(&self) -> Result<i64> {
         let conn = self.lock()?;
-        let version: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(version)
+        query_schema_version(&conn)
     }
 
     /// Ensures a `sync_groups` row exists and returns its stored state.
@@ -614,6 +623,24 @@ impl StateStore {
     }
 }
 
+fn query_schema_version(conn: &Connection) -> Result<i64> {
+    let version: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(version)
+}
+
+fn ensure_supported_schema_version(current_version: i64) -> Result<()> {
+    if current_version > SCHEMA_VERSION {
+        return Err(TaskMeshError::Validation(format!(
+            "unsupported database schema version {current_version}; max supported is {SCHEMA_VERSION}"
+        )));
+    }
+    Ok(())
+}
+
 fn run_migrations(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(
@@ -622,16 +649,8 @@ fn run_migrations(conn: &mut Connection) -> Result<()> {
             applied_at TEXT NOT NULL
         );",
     )?;
-    let current_version: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
-        [],
-        |r| r.get(0),
-    )?;
-    if current_version > SCHEMA_VERSION {
-        return Err(TaskMeshError::Validation(format!(
-            "unsupported database schema version {current_version}; max supported is {SCHEMA_VERSION}"
-        )));
-    }
+    let current_version = query_schema_version(&tx)?;
+    ensure_supported_schema_version(current_version)?;
     if current_version < 1 {
         tx.execute_batch(MIGRATION_V1_SQL)?;
         tx.execute(
@@ -1387,5 +1406,97 @@ mod tests {
         assert!(recent[1].deletes_blocked);
 
         assert_eq!(store.list_recent_sync_runs(1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn open_read_only_keeps_v1_unchanged_without_wal_and_reads_status_tables() {
+        let dir = TempDir::new();
+        let db_path = dir.0.join("v1-ro.sqlite3");
+        let wal_path = dir.0.join("v1-ro.sqlite3-wal");
+        let shm_path = dir.0.join("v1-ro.sqlite3-shm");
+        let now = format_ts(Utc::now());
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA busy_timeout = 5000;
+                 PRAGMA foreign_keys = ON;
+                 CREATE TABLE schema_migrations (
+                     version INTEGER PRIMARY KEY,
+                     applied_at TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+            conn.execute_batch(MIGRATION_V1_SQL).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sync_groups (id, last_successful_sync_at, updated_at) VALUES ('g1', ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sync_runs (
+                    trigger, started_at, finished_at, dry_run, success,
+                    created_count, updated_count, completed_count, reopened_count,
+                    deleted_count, conflicts_count, skipped_count,
+                    deletes_blocked, elicitation_blocked, warnings_json, error_message
+                ) VALUES ('manual', ?1, ?1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, '[]', NULL)",
+                params![now],
+            )
+            .unwrap();
+        }
+
+        let before_bytes = fs::read(&db_path).unwrap();
+        assert!(!wal_path.exists());
+        assert!(!shm_path.exists());
+
+        let store = StateStore::open_read_only(&db_path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 1);
+        let groups = store.list_group_states().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].id, "g1");
+        let runs = store.list_recent_sync_runs(5).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].success);
+        drop(store);
+
+        let after_bytes = fs::read(&db_path).unwrap();
+        assert_eq!(after_bytes, before_bytes);
+        assert!(!wal_path.exists());
+        assert!(!shm_path.exists());
+    }
+
+    #[test]
+    fn open_read_only_rejects_future_schema_version() {
+        let dir = TempDir::new();
+        let db_path = dir.0.join("future.sqlite3");
+        let future_version = SCHEMA_VERSION + 1;
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                     version INTEGER PRIMARY KEY,
+                     applied_at TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                params![future_version, format_ts(Utc::now())],
+            )
+            .unwrap();
+        }
+
+        let err = match StateStore::open_read_only(&db_path) {
+            Ok(_) => panic!("expected error for future schema version"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, TaskMeshError::Validation(_)));
+        assert!(err.to_string().contains(&future_version.to_string()));
     }
 }

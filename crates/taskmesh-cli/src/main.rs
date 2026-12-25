@@ -733,14 +733,18 @@ fn cmd_account_remove(
         }
     );
     if purge_secrets {
-        if outcome.preserved_shared_default {
-            println!(
+        match (
+            outcome.removed_client_credentials,
+            outcome.preserved_shared_default,
+        ) {
+            (true, true) => println!(
+                "Client credentials: removed '{label}' credentials; preserved shared '{DEFAULT_GOOGLE_ACCOUNT}' credentials because other Google accounts remain configured"
+            ),
+            (false, true) => println!(
                 "Client credentials: preserved shared '{DEFAULT_GOOGLE_ACCOUNT}' credentials because other Google accounts remain configured"
-            );
-        } else if outcome.removed_client_credentials {
-            println!("Client credentials: removed");
-        } else {
-            println!("Client credentials: not present");
+            ),
+            (true, false) => println!("Client credentials: removed"),
+            (false, false) => println!("Client credentials: not present"),
         }
     } else {
         println!("Client credentials: kept (pass --purge-secrets to delete them)");

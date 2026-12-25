@@ -4,7 +4,6 @@ use std::fs;
 use std::path::Path;
 
 use taskmesh_core::error::Result;
-#[cfg(target_os = "macos")]
 use taskmesh_core::provider::ProviderKind;
 
 use crate::interactive::{self, MenuOption, PromptOutcome};
@@ -44,7 +43,7 @@ pub(crate) async fn run_outcome(
     let existing_config = paths.config_path.exists();
 
     // Step 1: Welcome, directories, and informational binary signing check.
-    println!("TaskMesh Setup");
+    println!("Step 1/5: TaskMesh Setup");
     println!();
     if existing_config {
         println!(
@@ -63,7 +62,8 @@ pub(crate) async fn run_outcome(
     // Step 2: Provider-agnostic account connection loop.
     println!();
     println!("Step 2/5: Connect accounts");
-    let mut connected_any = !config.configured_google_accounts().is_empty();
+    let mut connected_any = !config.configured_google_accounts().is_empty()
+        || config.uses_provider(ProviderKind::Apple);
     let mut ask_before_add = connected_any;
     loop {
         if ask_before_add {

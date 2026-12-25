@@ -598,23 +598,39 @@ fn prompt_new_google_secret(
     };
 
     let slot = if default_exists {
-        let options = vec![
-            MenuOption::new(
-                SecretSlotChoice::PerAccount,
-                format!("Store for '{label}' only (keep shared '{DEFAULT_GOOGLE_ACCOUNT}')"),
-            ),
-            MenuOption::new(
-                SecretSlotChoice::SharedDefault,
-                format!("Overwrite shared '{DEFAULT_GOOGLE_ACCOUNT}' credentials"),
-            ),
-        ];
-        match prompt_select("Where should these client credentials be stored?", options)? {
-            PromptOutcome::Value(SecretSlotChoice::PerAccount) => label.to_string(),
-            PromptOutcome::Value(SecretSlotChoice::SharedDefault) => {
-                DEFAULT_GOOGLE_ACCOUNT.to_string()
+        if label == DEFAULT_GOOGLE_ACCOUNT {
+            println!(
+                "Warning: '{DEFAULT_GOOGLE_ACCOUNT}' client credentials are shared by Google accounts without their own client credentials."
+            );
+            match prompt_confirm(
+                &format!("Overwrite shared '{DEFAULT_GOOGLE_ACCOUNT}' client credentials?"),
+                false,
+            )? {
+                PromptOutcome::Value(true) => DEFAULT_GOOGLE_ACCOUNT.to_string(),
+                PromptOutcome::Value(false) | PromptOutcome::Back => {
+                    return Ok(PromptOutcome::Back);
+                }
+                PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
             }
-            PromptOutcome::Back => return Ok(PromptOutcome::Back),
-            PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
+        } else {
+            let options = vec![
+                MenuOption::new(
+                    SecretSlotChoice::PerAccount,
+                    format!("Store for '{label}' only (keep shared '{DEFAULT_GOOGLE_ACCOUNT}')"),
+                ),
+                MenuOption::new(
+                    SecretSlotChoice::SharedDefault,
+                    format!("Overwrite shared '{DEFAULT_GOOGLE_ACCOUNT}' credentials"),
+                ),
+            ];
+            match prompt_select("Where should these client credentials be stored?", options)? {
+                PromptOutcome::Value(SecretSlotChoice::PerAccount) => label.to_string(),
+                PromptOutcome::Value(SecretSlotChoice::SharedDefault) => {
+                    DEFAULT_GOOGLE_ACCOUNT.to_string()
+                }
+                PromptOutcome::Back => return Ok(PromptOutcome::Back),
+                PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
+            }
         }
     } else if per_account_exists {
         label.to_string()
@@ -781,31 +797,51 @@ async fn run_manage_google_account(
                     .configured_google_accounts()
                     .iter()
                     .any(|acct| acct != label);
-                let shared_label = if default_exists && other_accounts_exist {
-                    format!(
-                        "Overwrite shared '{DEFAULT_GOOGLE_ACCOUNT}' credentials (affects accounts without per-account secrets)"
-                    )
-                } else if default_exists {
-                    format!("Overwrite shared '{DEFAULT_GOOGLE_ACCOUNT}' credentials")
+                let (per_account, force_shared) = if label == DEFAULT_GOOGLE_ACCOUNT {
+                    if default_exists {
+                        println!(
+                            "Warning: '{DEFAULT_GOOGLE_ACCOUNT}' client credentials are shared by Google accounts without their own client credentials."
+                        );
+                        match prompt_confirm(
+                            &format!(
+                                "Overwrite shared '{DEFAULT_GOOGLE_ACCOUNT}' client credentials?"
+                            ),
+                            false,
+                        )? {
+                            PromptOutcome::Value(true) => (false, true),
+                            PromptOutcome::Value(false) | PromptOutcome::Back => continue,
+                            PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
+                        }
+                    } else {
+                        (false, true)
+                    }
                 } else {
-                    format!("Store as shared '{DEFAULT_GOOGLE_ACCOUNT}' credentials")
-                };
+                    let shared_label = if default_exists && other_accounts_exist {
+                        format!(
+                            "Overwrite shared '{DEFAULT_GOOGLE_ACCOUNT}' credentials (affects accounts without per-account secrets)"
+                        )
+                    } else if default_exists {
+                        format!("Overwrite shared '{DEFAULT_GOOGLE_ACCOUNT}' credentials")
+                    } else {
+                        format!("Store as shared '{DEFAULT_GOOGLE_ACCOUNT}' credentials")
+                    };
 
-                let slot_options = vec![
-                    MenuOption::new(
-                        SecretSlotChoice::PerAccount,
-                        format!("Store for '{label}' only"),
-                    ),
-                    MenuOption::new(SecretSlotChoice::SharedDefault, shared_label),
-                ];
-                let (per_account, force_shared) = match prompt_select(
-                    "Where should the updated client_secret.json be stored?",
-                    slot_options,
-                )? {
-                    PromptOutcome::Value(SecretSlotChoice::PerAccount) => (true, false),
-                    PromptOutcome::Value(SecretSlotChoice::SharedDefault) => (false, true),
-                    PromptOutcome::Back => continue,
-                    PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
+                    let slot_options = vec![
+                        MenuOption::new(
+                            SecretSlotChoice::PerAccount,
+                            format!("Store for '{label}' only"),
+                        ),
+                        MenuOption::new(SecretSlotChoice::SharedDefault, shared_label),
+                    ];
+                    match prompt_select(
+                        "Where should the updated client_secret.json be stored?",
+                        slot_options,
+                    )? {
+                        PromptOutcome::Value(SecretSlotChoice::PerAccount) => (true, false),
+                        PromptOutcome::Value(SecretSlotChoice::SharedDefault) => (false, true),
+                        PromptOutcome::Back => continue,
+                        PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
+                    }
                 };
 
                 match manage::import_google_client_secret(
@@ -1633,6 +1669,10 @@ async fn run_edit_single_link(
 
                 let mut updated_group = group;
                 updated_group.endpoints.remove(idx);
+                let warning = manage::is_same_kind_directional_delete_warning(
+                    &updated_group,
+                    config.sync.delete_policy,
+                );
                 let mut next_config = config.clone();
                 next_config.update_group(updated_group)?;
                 next_config.save_to_path(&paths.config_path)?;
@@ -1646,6 +1686,9 @@ async fn run_edit_single_link(
                     "Removed {} from '{group_id}' (remote tasks were not deleted).",
                     manage::format_endpoint_label(&removed_ep)
                 );
+                if let Some(warn) = warning {
+                    eprintln!("warning: {warn}");
+                }
             }
             EditLinkAction::ToggleOnlyScheduled => {
                 let mut updated_group = group;
@@ -1891,8 +1934,10 @@ pub(crate) fn maybe_prompt_service_reload(
 
         match prompt_confirm("Restart background service to apply changes?", true)? {
             PromptOutcome::Value(true) => {
-                taskmesh_macos::launchd::start(&cfg)?;
-                println!("Restarted LaunchAgent '{}'", cfg.label);
+                match taskmesh_macos::launchd::start(&cfg) {
+                    Ok(()) => println!("Restarted LaunchAgent '{}'", cfg.label),
+                    Err(err) => eprintln!("error: could not restart LaunchAgent: {err}"),
+                }
                 Ok(PromptOutcome::Value(()))
             }
             PromptOutcome::Value(false) | PromptOutcome::Back => Ok(PromptOutcome::Value(())),

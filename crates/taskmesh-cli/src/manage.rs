@@ -210,12 +210,21 @@ pub fn import_google_client_secret(
     Ok((slot.to_string(), creds))
 }
 
+fn secret_slot_present<T>(result: Result<Option<T>>) -> Result<bool> {
+    match result {
+        Ok(Some(_)) | Err(TaskMeshError::Auth(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 /// Removes a Google account profile from `config` and cleans up its stored token.
 ///
-/// Client credentials are deleted only when `purge_secrets` is `true`. When removing `"default"`
-/// while other configured Google accounts remain, the shared `"default"` client credentials are
-/// preserved; when removing the final remaining account, orphaned `"default"` client credentials
-/// are deleted as well.
+/// Client credentials are deleted only when `purge_secrets` is `true`. Shared `"default"` client
+/// credentials are preserved whenever other configured Google accounts remain; when removing the
+/// final remaining account, orphaned `"default"` client credentials are deleted as well.
+/// Unreadable auth payloads (`TaskMeshError::Auth`) are treated as present so corrupt files or
+/// entries can be removed without leaving config out of sync.
 pub fn remove_google_account_with_cleanup(
     config: &mut AppConfig,
     token_store: &dyn TokenStore,
@@ -225,38 +234,51 @@ pub fn remove_google_account_with_cleanup(
     let mut next_config = config.clone();
     next_config.remove_google_account(label)?;
 
-    let removed_token = token_store.load_token(label)?.is_some();
-    token_store.delete_token(label)?;
+    let remaining_google = next_config.configured_google_accounts();
+    let removed_token = secret_slot_present(token_store.load_token(label))?;
 
-    let mut removed_client_credentials = false;
+    let mut delete_label_credentials = false;
+    let mut delete_default_credentials = false;
+    let mut label_credentials_present = false;
+    let mut default_credentials_present = false;
     let mut preserved_shared_default = false;
 
     if purge_secrets {
-        let remaining_google = next_config.configured_google_accounts();
         if label == DEFAULT_GOOGLE_ACCOUNT && !remaining_google.is_empty() {
-            preserved_shared_default = token_store
-                .load_client_credentials(DEFAULT_GOOGLE_ACCOUNT)?
-                .is_some();
+            preserved_shared_default =
+                secret_slot_present(token_store.load_client_credentials(DEFAULT_GOOGLE_ACCOUNT))?;
         } else {
-            removed_client_credentials = token_store.load_client_credentials(label)?.is_some();
-            token_store.delete_client_credentials(label)?;
+            delete_label_credentials = true;
+            label_credentials_present =
+                secret_slot_present(token_store.load_client_credentials(label))?;
 
-            if label != DEFAULT_GOOGLE_ACCOUNT && remaining_google.is_empty() {
-                if token_store
-                    .load_client_credentials(DEFAULT_GOOGLE_ACCOUNT)?
-                    .is_some()
-                {
-                    removed_client_credentials = true;
+            if label != DEFAULT_GOOGLE_ACCOUNT {
+                let default_present = secret_slot_present(
+                    token_store.load_client_credentials(DEFAULT_GOOGLE_ACCOUNT),
+                )?;
+                if remaining_google.is_empty() {
+                    delete_default_credentials = true;
+                    default_credentials_present = default_present;
+                } else {
+                    preserved_shared_default = default_present;
                 }
-                token_store.delete_client_credentials(DEFAULT_GOOGLE_ACCOUNT)?;
             }
         }
+    }
+
+    token_store.delete_token(label)?;
+
+    if delete_label_credentials {
+        token_store.delete_client_credentials(label)?;
+    }
+    if delete_default_credentials {
+        token_store.delete_client_credentials(DEFAULT_GOOGLE_ACCOUNT)?;
     }
 
     *config = next_config;
     Ok(AccountRemovalOutcome {
         removed_token,
-        removed_client_credentials,
+        removed_client_credentials: label_credentials_present || default_credentials_present,
         preserved_shared_default,
     })
 }
@@ -661,6 +683,187 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn remove_google_account_with_cleanup_non_default_purge_preserves_shared_default() {
+        let mut config = AppConfig::empty();
+        config
+            .add_google_account("personal", GoogleAccountConfig::default())
+            .unwrap();
+        config
+            .add_google_account("work", GoogleAccountConfig::default())
+            .unwrap();
+        config
+            .add_google_account("other", GoogleAccountConfig::default())
+            .unwrap();
+
+        let store = MemoryTokenStore::new();
+        store
+            .save_client_credentials(DEFAULT_GOOGLE_ACCOUNT, &sample_creds("shared"))
+            .unwrap();
+        store
+            .save_client_credentials("work", &sample_creds("work"))
+            .unwrap();
+        store
+            .save_token("personal", &sample_token("personal"))
+            .unwrap();
+        store.save_token("work", &sample_token("work")).unwrap();
+
+        // Non-default account without per-account credentials preserves shared default.
+        let personal_outcome =
+            remove_google_account_with_cleanup(&mut config, &store, "personal", true).unwrap();
+        assert_eq!(
+            personal_outcome,
+            AccountRemovalOutcome {
+                removed_token: true,
+                removed_client_credentials: false,
+                preserved_shared_default: true,
+            }
+        );
+        assert!(
+            store
+                .load_client_credentials(DEFAULT_GOOGLE_ACCOUNT)
+                .unwrap()
+                .is_some()
+        );
+
+        // Non-default account with per-account credentials removes its own slot and preserves shared default.
+        let work_outcome =
+            remove_google_account_with_cleanup(&mut config, &store, "work", true).unwrap();
+        assert_eq!(
+            work_outcome,
+            AccountRemovalOutcome {
+                removed_token: true,
+                removed_client_credentials: true,
+                preserved_shared_default: true,
+            }
+        );
+        assert!(store.load_client_credentials("work").unwrap().is_none());
+        assert!(
+            store
+                .load_client_credentials(DEFAULT_GOOGLE_ACCOUNT)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn remove_google_account_with_cleanup_deletes_corrupt_json_secrets() {
+        use taskmesh_core::auth::FileTokenStore;
+
+        let dir = std::env::temp_dir().join(format!(
+            "taskmesh-manage-corrupt-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = FileTokenStore::new(dir.clone());
+
+        let token_work = dir.join("token-work.json");
+        let client_work = dir.join("client-work.json");
+        let client_default = dir.join("client-default.json");
+        let token_last = dir.join("token-last.json");
+
+        std::fs::write(&token_work, "{invalid json").unwrap();
+        std::fs::write(&client_work, "{invalid json").unwrap();
+        std::fs::write(&client_default, "{invalid json").unwrap();
+        std::fs::write(&token_last, "{invalid json").unwrap();
+
+        let mut config = AppConfig::empty();
+        config
+            .add_google_account("work", GoogleAccountConfig::default())
+            .unwrap();
+        config
+            .add_google_account("last", GoogleAccountConfig::default())
+            .unwrap();
+
+        let outcome =
+            remove_google_account_with_cleanup(&mut config, &store, "work", true).unwrap();
+        assert_eq!(
+            outcome,
+            AccountRemovalOutcome {
+                removed_token: true,
+                removed_client_credentials: true,
+                preserved_shared_default: true,
+            }
+        );
+        assert!(!token_work.exists());
+        assert!(!client_work.exists());
+        assert!(client_default.exists());
+
+        let last_outcome =
+            remove_google_account_with_cleanup(&mut config, &store, "last", true).unwrap();
+        assert_eq!(
+            last_outcome,
+            AccountRemovalOutcome {
+                removed_token: true,
+                removed_client_credentials: true,
+                preserved_shared_default: false,
+            }
+        );
+        assert!(!token_last.exists());
+        assert!(!client_default.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_google_account_with_cleanup_aborts_before_delete_on_probe_io_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use taskmesh_core::auth::OAuthToken;
+
+        struct FailingProbeStore {
+            deleted_token: AtomicBool,
+        }
+
+        impl TokenStore for FailingProbeStore {
+            fn load_token(&self, _account: &str) -> Result<Option<OAuthToken>> {
+                Ok(Some(sample_token("work")))
+            }
+            fn save_token(&self, _account: &str, _token: &OAuthToken) -> Result<()> {
+                Ok(())
+            }
+            fn delete_token(&self, _account: &str) -> Result<()> {
+                self.deleted_token.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn load_client_credentials(
+                &self,
+                _account: &str,
+            ) -> Result<Option<OAuthClientCredentials>> {
+                Err(TaskMeshError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "permission denied",
+                )))
+            }
+            fn save_client_credentials(
+                &self,
+                _account: &str,
+                _creds: &OAuthClientCredentials,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn delete_client_credentials(&self, _account: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut config = AppConfig::empty();
+        config
+            .add_google_account("work", GoogleAccountConfig::default())
+            .unwrap();
+        let store = FailingProbeStore {
+            deleted_token: AtomicBool::new(false),
+        };
+
+        let err = remove_google_account_with_cleanup(&mut config, &store, "work", true)
+            .expect_err("expected I/O error from client credential probe");
+        assert!(matches!(err, TaskMeshError::Io(_)));
+        assert!(!store.deleted_token.load(Ordering::SeqCst));
+        assert!(config.providers.google.accounts.contains_key("work"));
     }
 
     #[test]
