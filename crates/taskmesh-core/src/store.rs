@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::error::{Result, TaskMeshError};
 use crate::model::{CanonicalTask, RecurrenceRule, SyncReport, TaskSchedule, TriggerKind};
 
-const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const MIGRATION_V1_SQL: &str = r#"
 CREATE TABLE sync_groups (
@@ -83,6 +83,53 @@ CREATE TABLE sync_runs (
     error_message TEXT
 );
 CREATE INDEX idx_sync_runs_started_at ON sync_runs(started_at DESC);
+"#;
+
+const MIGRATION_V2_SQL: &str = r#"
+CREATE TABLE provider_bindings_v2 (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id TEXT NOT NULL,
+    canonical_id TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    list_id TEXT NOT NULL,
+    remote_task_id TEXT NOT NULL,
+    remote_parent_id TEXT,
+    content_hash TEXT,
+    remote_modified_at TEXT,
+    last_synced_at TEXT,
+    FOREIGN KEY (group_id) REFERENCES sync_groups(id) ON DELETE CASCADE,
+    FOREIGN KEY (canonical_id) REFERENCES canonical_tasks(id) ON DELETE CASCADE,
+    UNIQUE (provider_id, list_id, remote_task_id),
+    UNIQUE (canonical_id, provider_id, list_id)
+);
+INSERT INTO provider_bindings_v2 (
+    id,
+    group_id,
+    canonical_id,
+    provider_id,
+    list_id,
+    remote_task_id,
+    remote_parent_id,
+    content_hash,
+    remote_modified_at,
+    last_synced_at
+)
+SELECT
+    id,
+    group_id,
+    canonical_id,
+    provider_id,
+    list_id,
+    remote_task_id,
+    remote_parent_id,
+    content_hash,
+    remote_modified_at,
+    last_synced_at
+FROM provider_bindings;
+DROP TABLE provider_bindings;
+ALTER TABLE provider_bindings_v2 RENAME TO provider_bindings;
+CREATE INDEX idx_provider_bindings_group ON provider_bindings(group_id);
+CREATE INDEX idx_provider_bindings_canonical ON provider_bindings(canonical_id);
 "#;
 
 /// Sync watermark timestamps tracked per group.
@@ -221,6 +268,37 @@ impl StateStore {
     pub fn get_group_state(&self, group_id: &str) -> Result<Option<GroupState>> {
         let conn = self.lock()?;
         get_group_state_locked(&conn, group_id)
+    }
+
+    /// Lists watermark state for all sync groups ordered by group ID.
+    pub fn list_group_states(&self) -> Result<Vec<GroupState>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, last_full_sync_at, last_incremental_sync_at, last_successful_sync_at, updated_at
+             FROM sync_groups
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], read_raw_group_state)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().map(decode_group_state).collect()
+    }
+
+    /// Clears `last_full_sync_at` for a group so the next sync performs a full reconcile.
+    pub fn reset_group_full_sync(&self, group_id: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let updated = conn.execute(
+            "UPDATE sync_groups SET last_full_sync_at = NULL, updated_at = ?2 WHERE id = ?1",
+            params![group_id, format_ts(Utc::now())],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Deletes a sync group and its cascaded canonical tasks and provider bindings.
+    pub fn delete_group(&self, group_id: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let deleted = conn.execute("DELETE FROM sync_groups WHERE id = ?1", params![group_id])?;
+        Ok(deleted > 0)
     }
 
     /// Inserts or updates a group's watermark timestamps.
@@ -369,7 +447,7 @@ impl StateStore {
         rows.into_iter().map(decode_canonical_task).collect()
     }
 
-    /// Inserts or updates a provider binding keyed by `(canonical_id, provider_id)`.
+    /// Inserts or updates a provider binding keyed by `(canonical_id, provider_id, list_id)`.
     pub fn upsert_binding(&self, binding: &ProviderBinding) -> Result<()> {
         let conn = self.lock()?;
         conn.execute(
@@ -384,9 +462,8 @@ impl StateStore {
                 remote_modified_at,
                 last_synced_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-            ON CONFLICT(canonical_id, provider_id) DO UPDATE SET
+            ON CONFLICT(canonical_id, provider_id, list_id) DO UPDATE SET
                 group_id = excluded.group_id,
-                list_id = excluded.list_id,
                 remote_task_id = excluded.remote_task_id,
                 remote_parent_id = excluded.remote_parent_id,
                 content_hash = excluded.content_hash,
@@ -438,7 +515,7 @@ impl StateStore {
                 remote_parent_id, content_hash, remote_modified_at, last_synced_at
              FROM provider_bindings
              WHERE canonical_id = ?1
-             ORDER BY provider_id ASC",
+             ORDER BY provider_id ASC, list_id ASC",
         )?;
         let rows = stmt
             .query_map(params![canonical_id], read_raw_binding)?
@@ -455,7 +532,7 @@ impl StateStore {
                 remote_parent_id, content_hash, remote_modified_at, last_synced_at
              FROM provider_bindings
              WHERE group_id = ?1
-             ORDER BY canonical_id ASC, provider_id ASC",
+             ORDER BY canonical_id ASC, provider_id ASC, list_id ASC",
         )?;
         let rows = stmt
             .query_map(params![group_id], read_raw_binding)?
@@ -464,11 +541,16 @@ impl StateStore {
     }
 
     /// Deletes a provider binding, returning `true` when a row was removed.
-    pub fn delete_binding(&self, canonical_id: &str, provider_id: &str) -> Result<bool> {
+    pub fn delete_binding(
+        &self,
+        canonical_id: &str,
+        provider_id: &str,
+        list_id: &str,
+    ) -> Result<bool> {
         let conn = self.lock()?;
         let deleted = conn.execute(
-            "DELETE FROM provider_bindings WHERE canonical_id = ?1 AND provider_id = ?2",
-            params![canonical_id, provider_id],
+            "DELETE FROM provider_bindings WHERE canonical_id = ?1 AND provider_id = ?2 AND list_id = ?3",
+            params![canonical_id, provider_id, list_id],
         )?;
         Ok(deleted > 0)
     }
@@ -557,8 +639,43 @@ fn run_migrations(conn: &mut Connection) -> Result<()> {
             params![1_i64, format_ts(Utc::now())],
         )?;
     }
+    if current_version < 2 {
+        tx.execute_batch(MIGRATION_V2_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![2_i64, format_ts(Utc::now())],
+        )?;
+    }
     tx.commit()?;
     Ok(())
+}
+
+type RawGroupState = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+);
+
+fn read_raw_group_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawGroupState> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
+}
+
+fn decode_group_state((id, full, inc, ok, updated): RawGroupState) -> Result<GroupState> {
+    Ok(GroupState {
+        id,
+        last_full_sync_at: parse_opt_ts(full)?,
+        last_incremental_sync_at: parse_opt_ts(inc)?,
+        last_successful_sync_at: parse_opt_ts(ok)?,
+        updated_at: parse_ts(&updated)?,
+    })
 }
 
 fn get_group_state_locked(conn: &Connection, group_id: &str) -> Result<Option<GroupState>> {
@@ -568,27 +685,10 @@ fn get_group_state_locked(conn: &Connection, group_id: &str) -> Result<Option<Gr
              FROM sync_groups
              WHERE id = ?1",
             params![group_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            },
+            read_raw_group_state,
         )
         .optional()?;
-    raw.map(|(id, full, inc, ok, updated)| {
-        Ok(GroupState {
-            id,
-            last_full_sync_at: parse_opt_ts(full)?,
-            last_incremental_sync_at: parse_opt_ts(inc)?,
-            last_successful_sync_at: parse_opt_ts(ok)?,
-            updated_at: parse_ts(&updated)?,
-        })
-    })
-    .transpose()
+    raw.map(decode_group_state).transpose()
 }
 
 struct RawCanonicalTask {
@@ -865,12 +965,12 @@ mod tests {
         let db_path = dir.0.join("nested").join("state.sqlite3");
 
         let store = StateStore::open(&db_path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 1);
+        assert_eq!(store.schema_version().unwrap(), 2);
         drop(store);
 
         // Re-opening runs migrations idempotently and preserves connection pragmas.
         let store = StateStore::open(&db_path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 1);
+        assert_eq!(store.schema_version().unwrap(), 2);
         {
             let conn = store.lock().unwrap();
             let journal_mode: String = conn
@@ -1025,7 +1125,7 @@ mod tests {
         };
         assert!(store.upsert_binding(&duplicate_remote).is_err());
 
-        // Upserting by (canonical_id, provider_id) updates the existing binding.
+        // Upserting by (canonical_id, provider_id, list_id) updates the existing binding.
         let updated_google = ProviderBinding {
             content_hash: Some("hash-2".to_string()),
             ..google_binding
@@ -1038,9 +1138,191 @@ mod tests {
             Some(updated_google)
         );
 
-        assert!(store.delete_binding("c1", "apple").unwrap());
-        assert!(!store.delete_binding("c1", "apple").unwrap());
+        assert!(store.delete_binding("c1", "apple", "list-a").unwrap());
+        assert!(!store.delete_binding("c1", "apple", "list-a").unwrap());
         assert_eq!(store.get_bindings_for_canonical("c1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migration_v1_to_v2_preserves_rows_and_allows_same_provider_lists() {
+        let dir = TempDir::new();
+        let db_path = dir.0.join("v1.sqlite3");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA busy_timeout = 5000;
+                 PRAGMA journal_mode = WAL;
+                 PRAGMA foreign_keys = ON;
+                 CREATE TABLE schema_migrations (
+                     version INTEGER PRIMARY KEY,
+                     applied_at TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+            conn.execute_batch(MIGRATION_V1_SQL).unwrap();
+            let now = format_ts(Utc::now());
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sync_groups (id, updated_at) VALUES ('g1', ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO canonical_tasks (
+                    id, group_id, title, completed, schedule_json, starred, updated_at
+                ) VALUES ('c1', 'g1', 'Existing task', 0, '\"Unscheduled\"', 0, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO provider_bindings (
+                    group_id, canonical_id, provider_id, list_id, remote_task_id, content_hash
+                ) VALUES ('g1', 'c1', 'apple', 'list-a', 'ap-1', 'hash-a')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = StateStore::open(&db_path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 2);
+        {
+            let conn = store.lock().unwrap();
+            let foreign_keys: i64 = conn
+                .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(foreign_keys, 1);
+        }
+
+        let seeded = store
+            .get_binding_by_remote("apple", "list-a", "ap-1")
+            .unwrap()
+            .expect("seeded v1 binding must survive migration");
+        assert_eq!(seeded.canonical_id, "c1");
+        assert_eq!(seeded.content_hash.as_deref(), Some("hash-a"));
+
+        // Second binding for the same (canonical_id, provider_id) on a different list succeeds.
+        let list_b_binding = ProviderBinding {
+            group_id: "g1".to_string(),
+            canonical_id: "c1".to_string(),
+            provider_id: "apple".to_string(),
+            list_id: "list-b".to_string(),
+            remote_task_id: "ap-2".to_string(),
+            remote_parent_id: None,
+            content_hash: Some("hash-b".to_string()),
+            remote_modified_at: None,
+            last_synced_at: None,
+        };
+        store.upsert_binding(&list_b_binding).unwrap();
+        assert_eq!(store.get_bindings_for_canonical("c1").unwrap().len(), 2);
+
+        // Duplicate (provider_id, list_id, remote_task_id) still violates UNIQUE constraint.
+        store
+            .upsert_canonical_task(&sample_task("c2", "g1", None))
+            .unwrap();
+        let dup_remote = ProviderBinding {
+            canonical_id: "c2".to_string(),
+            ..list_b_binding.clone()
+        };
+        assert!(store.upsert_binding(&dup_remote).is_err());
+
+        // delete_binding removes only the specified list_id.
+        assert!(store.delete_binding("c1", "apple", "list-a").unwrap());
+        let remaining = store.get_bindings_for_canonical("c1").unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].list_id, "list-b");
+    }
+
+    #[test]
+    fn delete_group_cascades_tasks_and_bindings_only_for_target_group() {
+        let store = StateStore::open_in_memory().unwrap();
+        store.ensure_group("g1").unwrap();
+        store.ensure_group("g2").unwrap();
+        store
+            .upsert_canonical_task(&sample_task("c1", "g1", None))
+            .unwrap();
+        store
+            .upsert_canonical_task(&sample_task("c2", "g2", None))
+            .unwrap();
+        store
+            .upsert_binding(&ProviderBinding {
+                group_id: "g1".to_string(),
+                canonical_id: "c1".to_string(),
+                provider_id: "apple".to_string(),
+                list_id: "list-a".to_string(),
+                remote_task_id: "ap-1".to_string(),
+                remote_parent_id: None,
+                content_hash: Some("h1".to_string()),
+                remote_modified_at: None,
+                last_synced_at: None,
+            })
+            .unwrap();
+        store
+            .upsert_binding(&ProviderBinding {
+                group_id: "g2".to_string(),
+                canonical_id: "c2".to_string(),
+                provider_id: "apple".to_string(),
+                list_id: "list-b".to_string(),
+                remote_task_id: "ap-2".to_string(),
+                remote_parent_id: None,
+                content_hash: Some("h2".to_string()),
+                remote_modified_at: None,
+                last_synced_at: None,
+            })
+            .unwrap();
+
+        assert!(store.delete_group("g1").unwrap());
+        assert!(!store.delete_group("g1").unwrap());
+
+        assert!(store.get_group_state("g1").unwrap().is_none());
+        assert!(store.list_canonical_tasks("g1", true).unwrap().is_empty());
+        assert!(store.list_bindings_for_group("g1").unwrap().is_empty());
+
+        assert!(store.get_group_state("g2").unwrap().is_some());
+        assert_eq!(store.list_canonical_tasks("g2", true).unwrap().len(), 1);
+        assert_eq!(store.list_bindings_for_group("g2").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reset_group_full_sync_and_list_group_states() {
+        let store = StateStore::open_in_memory().unwrap();
+        let t1 = DateTime::from_timestamp(1_800_000_100, 0).unwrap();
+        let t2 = DateTime::from_timestamp(1_800_000_200, 0).unwrap();
+
+        store
+            .update_group_state(&GroupState {
+                id: "zeta".to_string(),
+                last_full_sync_at: Some(t1),
+                last_incremental_sync_at: Some(t2),
+                last_successful_sync_at: Some(t2),
+                updated_at: t2,
+            })
+            .unwrap();
+        store
+            .update_group_state(&GroupState {
+                id: "alpha".to_string(),
+                last_full_sync_at: Some(t1),
+                last_incremental_sync_at: Some(t1),
+                last_successful_sync_at: Some(t2),
+                updated_at: t2,
+            })
+            .unwrap();
+
+        assert!(!store.reset_group_full_sync("missing").unwrap());
+        assert!(store.reset_group_full_sync("zeta").unwrap());
+
+        let states = store.list_group_states().unwrap();
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0].id, "alpha");
+        assert_eq!(states[0].last_full_sync_at, Some(t1));
+        assert_eq!(states[1].id, "zeta");
+        assert_eq!(states[1].last_full_sync_at, None);
+        assert_eq!(states[1].last_incremental_sync_at, Some(t2));
+        assert_eq!(states[1].last_successful_sync_at, Some(t2));
     }
 
     #[test]

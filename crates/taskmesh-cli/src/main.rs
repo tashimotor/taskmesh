@@ -1318,7 +1318,7 @@ mod tests {
         ));
         let db_path = dir.join("nested").join("state.sqlite3");
         let store = open_state_store_for_sync(&db_path, true).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 1);
+        assert_eq!(store.schema_version().unwrap(), 2);
         assert!(!db_path.exists());
         assert!(!dir.exists());
     }
