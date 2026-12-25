@@ -1,23 +1,94 @@
 # TaskMesh
 
-TaskMesh is a Cargo workspace in Rust (edition 2024) for synchronizing tasks between Google Tasks and Apple Reminders on macOS.
+TaskMesh is a Cargo workspace in Rust (edition 2024) that synchronizes tasks bidirectionally between Google Tasks (`https://tasksmcp.googleapis.com/mcp/v1`) and Apple Reminders on macOS.
 
 ## Workspace layout
 
-- **crates/taskmesh-core**: holds the core domain model and synchronization engine crate.
-- **crates/taskmesh-macos**: holds the macOS platform integration crate.
-- **crates/taskmesh-provider-google**: holds the Google Tasks provider crate.
-- **crates/taskmesh-provider-apple**: holds the Apple Reminders provider crate.
-- **crates/taskmesh-cli**: builds the `taskmesh` command-line binary.
-- **scripts/build-macos.sh**: builds the release binary, checks for the embedded `__TEXT,__info_plist` section, signs the executable, verifies the signature, and installs to `~/.local/bin/taskmesh` when `--install` is passed.
+- **crates/taskmesh-core**: defines the core domain types, configuration schema, SQLite state store, and synchronization engine.
+- **crates/taskmesh-macos**: integrates with macOS Keychain (`io.github.tashimotor.taskmesh`), `CFRunLoop` change watchers, and LaunchAgent management.
+- **crates/taskmesh-provider-google**: implements Google OAuth 2.0 PKCE (`S256`) and the Google Tasks MCP client.
+- **crates/taskmesh-provider-apple**: implements the EventKit reminders provider, alarm snooze handling, and optional read-only SQLite subtask discovery.
+- **crates/taskmesh-cli**: builds the `taskmesh` command-line binary and reactive daemon.
+- **scripts/build-macos.sh**: builds the release binary, validates the embedded `__TEXT,__info_plist` section with `otool`, signs and verifies the executable with `codesign`, and installs it to `~/.local/bin/taskmesh` when `--install` is passed.
+- **docs/**: hosts the static GitHub Pages site (`index.html`, `privacy.html`, `terms.html`, `styles.css`, and `.nojekyll`) published from `main` under `/docs`.
 
-The root `Cargo.toml` pins shared dependency versions under `[workspace.dependencies]` and defines internal path dependencies between crates.
+The root `Cargo.toml` declares shared dependency requirements under `[workspace.dependencies]` and defines internal path dependencies between workspace crates.
 
 ## Requirements
 
-Building and testing the full workspace requires macOS with the Rust stable toolchain (`rustfmt` and `clippy` components installed), `otool`, and `codesign`. Cross-platform crates (`taskmesh-core` and `taskmesh-provider-google`) compile and test on Linux as well.
+Building and testing the full workspace requires macOS with the Rust stable toolchain (`rustfmt` and `clippy` components installed). `scripts/build-macos.sh` and `taskmesh doctor` invoke `otool` and `codesign` on macOS. The cross-platform crates (`taskmesh-core` and `taskmesh-provider-google`) compile and pass tests on Linux as well.
 
-## Commands
+## Configuration
+
+TaskMesh resolves `config.toml` in the following order: `--config <PATH>`, `TASKMESH_CONFIG`, `~/.config/taskmesh/config.toml` when that file exists, and `<config_dir>/taskmesh/config.toml` (`~/Library/Application Support/taskmesh/config.toml` on macOS).
+
+The example below matches the schema and defaults in `crates/taskmesh-core/src/config.rs` with optional multi-account overrides included:
+
+```toml
+[sync]
+poll_interval_secs = 60
+full_sync_interval_hours = 6
+debounce_ms = 1500
+conflict_policy = "newest_wins" # "newest_wins" | "google_wins" | "apple_wins"
+delete_policy = "two_way" # "two_way" | "no_delete" | "google_to_apple" | "apple_to_google"
+max_deletes_per_cycle = 20
+max_delete_ratio = 0.30 # must be in (0.0, 1.0]
+snooze_sync_mode = "reschedule" # "reschedule" | "local_only"
+
+[security]
+token_store = "keychain" # "keychain" | "file"
+
+[providers.google]
+endpoint = "https://tasksmcp.googleapis.com/mcp/v1"
+# client_secret_path = "/path/to/client_secret.json"
+
+# Optional per-account overrides (account names match ASCII [a-zA-Z0-9_-]{1,64}).
+[providers.google.accounts.work]
+# endpoint = "https://tasksmcp.googleapis.com/mcp/v1"
+# client_secret_path = "/path/to/work_client_secret.json"
+
+[providers.apple]
+subtasks_sqlite = "auto" # "auto" | "off" | "required"
+
+[[groups]]
+id = "default"
+only_scheduled = false
+include_completed = true
+endpoints = [
+    { provider = "google", list = "~default" },
+    { provider = "apple", list = "Google Tasks" },
+]
+
+# Optional second group binding a named Google account.
+[[groups]]
+id = "work"
+only_scheduled = false
+include_completed = true
+endpoints = [
+    { provider = "google", account = "work", list = "Work" },
+    { provider = "apple", list = "Work" },
+]
+```
+
+Omitting `account` on a Google endpoint defaults to `"default"`. Setting `account` on an Apple endpoint fails validation.
+
+## Command-line interface
+
+Every subcommand accepts the global `--config <PATH>` option:
+
+- `taskmesh init [--account <ACCOUNT>] [--client-secret <PATH>] [--force]`: creates directories and `config.toml`, and optionally imports Google OAuth client credentials into the token store.
+- `taskmesh auth login [--account <ACCOUNT>]`: runs interactive OAuth 2.0 PKCE login in the browser for the selected Google account profile (default `default`).
+- `taskmesh auth status [--account <ACCOUNT>]`: prints client credential and token status without printing secret values.
+- `taskmesh auth logout [--account <ACCOUNT>]`: deletes the stored OAuth token for the selected Google account profile.
+- `taskmesh lists [--account <ACCOUNT>]`: lists accessible Google Tasks lists and Apple Reminders lists.
+- `taskmesh sync [--once] [--full] [--dry-run] [--allow-mass-delete] [--group <ID>]`: runs a single synchronization cycle.
+- `taskmesh daemon`: runs the reactive background synchronization daemon.
+- `taskmesh service install|uninstall|start|stop|status`: manages the macOS LaunchAgent plist (`io.github.tashimotor.taskmesh`).
+- `taskmesh service logs [--lines <LINES>]`: prints trailing lines from daemon log files (default `50`).
+- `taskmesh status`: prints config and state DB paths, accounts, groups, recent sync runs, and LaunchAgent status.
+- `taskmesh doctor`: checks configuration, state DB, macOS signing, embedded `__TEXT,__info_plist`, token store, Google MCP connectivity, EventKit access, and optional subtask SQLite availability.
+
+## Development commands
 
 Run checks from the repository root with Cargo on `PATH`:
 

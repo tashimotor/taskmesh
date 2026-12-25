@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TaskMesh: Google Tasks and Apple Reminders sync for macOS</title>
+  <meta name="description" content="TaskMesh is a local macOS command-line tool and background daemon in Rust for bidirectional synchronization between Google Tasks and Apple Reminders.">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="./">TaskMesh</a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="./" aria-current="page">Home</a>
+        <a href="./privacy.html">Privacy Policy</a>
+        <a href="./terms.html">Terms of Service</a>
+        <a href="https://github.com/tashimotor/taskmesh">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page-main">
+    <div class="hero">
+      <h1>TaskMesh</h1>
+      <p class="lead">
+        TaskMesh is a native macOS command-line tool and background daemon written in Rust that synchronizes tasks bidirectionally between Google Tasks and Apple Reminders. It connects directly from your Mac to the official Google Tasks MCP server at <code>https://tasksmcp.googleapis.com/mcp/v1</code> and to Apple Reminders through EventKit.
+      </p>
+      <div class="actions">
+        <a class="button button-primary" href="https://github.com/tashimotor/taskmesh">View source on GitHub</a>
+        <a class="button" href="./privacy.html">Privacy Policy</a>
+        <a class="button" href="./terms.html">Terms of Service</a>
+      </div>
+    </div>
+
+    <section aria-labelledby="capabilities-heading">
+      <h2 id="capabilities-heading">Synchronization capabilities</h2>
+      <ul>
+        <li><strong>Multi-account Google support</strong>: Named profiles under <code>[providers.google.accounts.&lt;name&gt;]</code> isolate OAuth tokens and optional endpoint or client secret overrides across sync groups.</li>
+        <li><strong>Exact due times and native notifications</strong>: Timed Google Tasks map to Apple Reminders due components and absolute EventKit alarms so macOS delivers native notifications.</li>
+        <li><strong>Snooze rescheduling</strong>: When a reminder alarm is snoozed past its due timestamp, TaskMesh propagates the new schedule back to Google Tasks under <code>snooze_sync_mode = "reschedule"</code>, or keeps the snooze local with <code>"local_only"</code>.</li>
+        <li><strong>Completed history backfill</strong>: Incremental runs query completions since the group watermark via <code>completed_since</code>, and scheduled full runs reconcile both endpoints.</li>
+        <li><strong>Optional subtask discovery</strong>: When EventKit omits parent relationships, TaskMesh can open Apple Reminders <code>Data-*.sqlite</code> stores in read-only mode to read subtask links, controlled by <code>providers.apple.subtasks_sqlite</code> (<code>auto</code>, <code>off</code>, or <code>required</code>).</li>
+        <li><strong>Reactive macOS daemon</strong>: A LaunchAgent managed by <code>taskmesh service</code> combines periodic polling with EventKit change and system wake notifications.</li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="storage-heading">
+      <h2 id="storage-heading">Local storage and privacy</h2>
+      <p>
+        TaskMesh runs entirely on your Mac with no developer-hosted servers, analytics, or telemetry. OAuth tokens and imported OAuth client credentials live in the macOS Keychain under service <code>io.github.tashimotor.taskmesh</code>, or in <code>0600</code> files when you select <code>security.token_store = "file"</code>. Task sync snapshots, canonical tasks, provider bindings, and run summaries live in a local SQLite database (<code>state.sqlite3</code>).
+      </p>
+      <p>
+        Google OAuth uses PKCE (<code>S256</code>) with the <code>https://www.googleapis.com/auth/tasks</code> scope so TaskMesh can read and update the Google Tasks lists bound in your sync groups. TaskMesh redacts access tokens, refresh tokens, authorization codes, and client secrets from <code>Debug</code> output and logs.
+      </p>
+    </section>
+
+    <section class="panel" aria-labelledby="docs-heading">
+      <h2 id="docs-heading">Documentation, license, and policies</h2>
+      <ul class="link-list">
+        <li><a href="./privacy.html">Privacy Policy</a> covers Google Tasks data access, local Keychain and SQLite storage, and revocation steps.</li>
+        <li><a href="./terms.html">Terms of Service</a> covers the MIT OR Apache-2.0 license terms, user responsibilities, and third-party API terms.</li>
+        <li>The <a href="https://github.com/tashimotor/taskmesh">GitHub repository</a> hosts the Rust workspace source code, configuration reference, and build scripts under the MIT OR Apache-2.0 license.</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <span>TaskMesh is dual-licensed under MIT OR Apache-2.0.</span>
+      <div class="footer-links">
+        <a href="./privacy.html">Privacy Policy</a>
+        <a href="./terms.html">Terms of Service</a>
+        <a href="https://github.com/tashimotor/taskmesh/issues">Issues</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

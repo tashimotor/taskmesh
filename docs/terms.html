@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Terms of Service | TaskMesh</title>
+  <meta name="description" content="Terms of Service for TaskMesh, open-source macOS synchronization software licensed under MIT OR Apache-2.0.">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="./">TaskMesh</a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="./">Home</a>
+        <a href="./privacy.html">Privacy Policy</a>
+        <a href="./terms.html" aria-current="page">Terms of Service</a>
+        <a href="https://github.com/tashimotor/taskmesh">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page-main">
+    <div class="doc-header">
+      <h1>Terms of service</h1>
+      <p class="doc-meta">Effective date: December 25, 2026</p>
+    </div>
+
+    <section aria-labelledby="license-heading">
+      <h2 id="license-heading">Open-source license</h2>
+      <p>
+        TaskMesh is open-source software dual-licensed under the <a href="https://github.com/tashimotor/taskmesh/blob/main/LICENSE-MIT">MIT License</a> or the <a href="https://github.com/tashimotor/taskmesh/blob/main/LICENSE-APACHE">Apache License, Version 2.0</a>, at your option. Your right to copy, modify, redistribute, and run the software follows those licenses.
+      </p>
+    </section>
+
+    <section aria-labelledby="warranty-heading">
+      <h2 id="warranty-heading">No warranty and liability</h2>
+      <p>
+        TaskMesh is provided "as is", without warranty of any kind, express or implied, as set out in the MIT and Apache-2.0 license texts. Authors and contributors are not liable for data loss, missed notifications, unexpected task modifications, or damages arising from using the software. Maintain backups of important task lists and review synchronization settings (including <code>delete_policy</code>, <code>conflict_policy</code>, <code>max_deletes_per_cycle</code>, <code>max_delete_ratio</code>, and <code>--dry-run</code>) before enabling automated runs.
+      </p>
+    </section>
+
+    <section aria-labelledby="accounts-heading">
+      <h2 id="accounts-heading">User accounts and credentials</h2>
+      <p>
+        TaskMesh runs locally under your own Google account and macOS user profile. You are responsible for securing your Mac, your Keychain or <code>0600</code> token files, and any Google Cloud OAuth client credentials that you supply or import via <code>taskmesh init --client-secret</code>, <code>config.toml</code>, or environment variables.
+      </p>
+    </section>
+
+    <section aria-labelledby="third-party-heading">
+      <h2 id="third-party-heading">Third-party services and compliance</h2>
+      <p>
+        Using TaskMesh with Google Tasks requires compliance with the <a href="https://developers.google.com/terms">Google APIs Terms of Service</a> and related Google account terms. Use of Apple Reminders depends on macOS and EventKit permissions that you manage locally. TaskMesh carries no affiliation with, endorsement by, or warranty from Google LLC or Apple Inc.
+      </p>
+    </section>
+
+    <section aria-labelledby="data-heading">
+      <h2 id="data-heading">Privacy</h2>
+      <p>
+        The <a href="./privacy.html">Privacy Policy</a> describes how TaskMesh accesses, stores, and removes local and Google Tasks data.
+      </p>
+    </section>
+
+    <section aria-labelledby="updates-heading">
+      <h2 id="updates-heading">Changes and contact</h2>
+      <p>
+        Updates to these terms appear on this page and in the GitHub repository with an updated effective date. Questions or reports can be submitted through <a href="https://github.com/tashimotor/taskmesh/issues">GitHub Issues</a>.
+      </p>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <span>TaskMesh is dual-licensed under MIT OR Apache-2.0.</span>
+      <div class="footer-links">
+        <a href="./">Home</a>
+        <a href="./privacy.html">Privacy Policy</a>
+        <a href="https://github.com/tashimotor/taskmesh">GitHub</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>
