@@ -2352,3 +2352,41 @@ async fn adding_third_endpoint_deduplicates_against_existing_canonical_tasks() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn dry_run_skips_missing_previously_bound_container_by_title() {
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+    google.insert_task(make_remote("~default", "g-1", "Tracked task"));
+    let r1 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r1.created, 1);
+
+    // Rename Apple list so config reference by title ("Google Tasks") no longer resolves,
+    // leaving stored binding ("apple", "list-apple") absent from active_ep_keys.
+    apple.replace_list("list-apple", "list-apple", "Renamed Tasks", false);
+
+    let mut rx = engine.subscribe();
+    let r2 = engine
+        .sync(SyncOptions {
+            dry_run: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(r2.created, 0);
+    assert!(r2.warnings.iter().any(|w| w.contains("does not exist yet")));
+
+    let mut events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        events.push(ev);
+    }
+    assert!(
+        events
+            .iter()
+            .all(|ev| !matches!(ev, SyncEvent::TaskCreated { .. })),
+        "unexpected TaskCreated event for missing container: {events:?}"
+    );
+}

@@ -583,6 +583,14 @@ impl SyncEngine {
                         }
                         None => {}
                     },
+                    None if !ep.list_exists
+                        && task_bindings.is_some_and(|m| {
+                            m.keys()
+                                .any(|key| key.0 == ep.provider_id && !active_ep_keys.contains(key))
+                        }) =>
+                    {
+                        unavailable_count += 1;
+                    }
                     None => {
                         unbound.push(ep.index);
                     }
