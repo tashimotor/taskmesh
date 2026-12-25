@@ -523,6 +523,14 @@ fn print_container_list(lists: &[taskmesh_core::model::RemoteList]) {
     }
 }
 
+fn open_state_store_for_sync(path: &Path, dry_run: bool) -> Result<StateStore> {
+    if dry_run && !path.exists() {
+        StateStore::open_in_memory()
+    } else {
+        StateStore::open(path)
+    }
+}
+
 async fn cmd_sync(
     paths: &AppPaths,
     full: bool,
@@ -533,7 +541,7 @@ async fn cmd_sync(
     let config = load_config(&paths.config_path)?;
     let accounts = google_accounts_for_sync(&config, group_filter.as_deref())?;
     let token_store = select_token_store(config.security.token_store, &paths.data_dir)?;
-    let store = StateStore::open(&paths.state_db_path)?;
+    let store = open_state_store_for_sync(&paths.state_db_path, dry_run)?;
     let bundle = daemon::build_providers_for_accounts(&config, &accounts, token_store)?;
 
     let engine = SyncEngine::new(config, store, bundle.providers);
@@ -853,7 +861,7 @@ async fn cmd_doctor(paths: &AppPaths) -> Result<()> {
                 }
                 TokenStoreKind::Keychain => {
                     println!(
-                        "[OK] Token store configured: macOS Keychain ({})",
+                        "[OK] Token store backend selected: macOS Keychain ({}) (checked per account below)",
                         taskmesh_macos::KEYCHAIN_SERVICE
                     );
                 }
@@ -1297,5 +1305,21 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn dry_run_does_not_create_missing_state_db() {
+        let dir = std::env::temp_dir().join(format!(
+            "taskmesh-cli-dryrun-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_path = dir.join("nested").join("state.sqlite3");
+        let store = open_state_store_for_sync(&db_path, true).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 1);
+        assert!(!db_path.exists());
+        assert!(!dir.exists());
     }
 }

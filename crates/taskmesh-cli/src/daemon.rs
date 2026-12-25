@@ -362,6 +362,10 @@ mod tests {
             message: "rate limited".to_string(),
         }));
         assert!(is_retryable_sync_error(&TaskMeshError::Http {
+            status: Some(500),
+            message: "internal server error".to_string(),
+        }));
+        assert!(is_retryable_sync_error(&TaskMeshError::Http {
             status: Some(503),
             message: "unavailable".to_string(),
         }));
@@ -379,6 +383,9 @@ mod tests {
         }));
         assert!(!is_retryable_sync_error(&TaskMeshError::Auth(
             "missing refresh token".to_string(),
+        )));
+        assert!(!is_retryable_sync_error(&TaskMeshError::Auth(
+            "OAuth token endpoint returned HTTP 400: invalid_grant".to_string(),
         )));
         assert!(!is_retryable_sync_error(&TaskMeshError::Provider {
             provider: "apple".to_string(),

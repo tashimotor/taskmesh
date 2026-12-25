@@ -784,35 +784,42 @@ impl TokenManager {
             .form(form)
             .send()
             .await
-            .map_err(|err| {
-                TaskMeshError::Auth(format!(
+            .map_err(|err| TaskMeshError::Http {
+                status: None,
+                message: format!(
                     "OAuth token request failed for account '{}': {}",
                     self.account,
                     err.without_url()
-                ))
+                ),
             })?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|err| {
-            TaskMeshError::Auth(format!(
+        let body = resp.text().await.map_err(|err| TaskMeshError::Http {
+            status: None,
+            message: format!(
                 "failed to read OAuth token response for account '{}': {}",
                 self.account,
                 err.without_url()
-            ))
+            ),
         })?;
 
         if !status.is_success() {
+            let code = status.as_u16();
             let detail = format_token_error(&body, secrets);
             warn!(
                 account = %self.account,
-                status = status.as_u16(),
+                status = code,
                 error = %detail,
                 "Google OAuth token endpoint returned an error"
             );
-            return Err(TaskMeshError::Auth(format!(
-                "OAuth token endpoint returned HTTP {}: {detail}",
-                status.as_u16()
-            )));
+            let message = format!("OAuth token endpoint returned HTTP {code}: {detail}");
+            if matches!(code, 408 | 429 | 500..=599) {
+                return Err(TaskMeshError::Http {
+                    status: Some(code),
+                    message,
+                });
+            }
+            return Err(TaskMeshError::Auth(message));
         }
 
         let parsed: TokenEndpointResponse = serde_json::from_str(&body).map_err(|err| {
@@ -1176,5 +1183,117 @@ mod tests {
         assert!(!msg.contains("secret-val"));
         assert!(!msg.contains("ref-val"));
         assert!(msg.contains("[REDACTED]"));
+    }
+
+    async fn spawn_single_response_server(
+        status_line: &'static str,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let listener = TcpListener::from_std(std_listener).unwrap();
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+        (format!("http://{addr}/token"), handle)
+    }
+
+    #[tokio::test]
+    async fn post_token_form_classifies_transient_and_permanent_errors() {
+        let store = Arc::new(MemoryTokenStore::new());
+        let secret = "client-secret-should-redact";
+
+        let (url_503, s503) = spawn_single_response_server(
+            "503 Service Unavailable",
+            r#"{"error":"temporarily_unavailable","error_description":"echo client-secret-should-redact"}"#,
+        )
+        .await;
+        let tm_503 = TokenManager::with_endpoints(
+            "work",
+            Arc::clone(&store) as Arc<dyn TokenStore>,
+            make_creds(secret),
+            reqwest::Client::new(),
+            OAuthEndpoints::new("http://127.0.0.1/auth", url_503),
+        );
+        let err_503 = tm_503
+            .post_token_form(&[("grant_type", "refresh_token")], &[secret])
+            .await
+            .err()
+            .expect("expected 503 error");
+        s503.await.unwrap();
+        match err_503 {
+            TaskMeshError::Http {
+                status: Some(503),
+                message,
+            } => {
+                assert!(message.contains("temporarily_unavailable"));
+                assert!(!message.contains(secret));
+                assert!(message.contains("[REDACTED]"));
+            }
+            other => panic!("expected Http(Some(503)), got {other:?}"),
+        }
+
+        let (url_400, s400) = spawn_single_response_server(
+            "400 Bad Request",
+            r#"{"error":"invalid_grant","error_description":"bad client-secret-should-redact"}"#,
+        )
+        .await;
+        let tm_400 = TokenManager::with_endpoints(
+            "work",
+            Arc::clone(&store) as Arc<dyn TokenStore>,
+            make_creds(secret),
+            reqwest::Client::new(),
+            OAuthEndpoints::new("http://127.0.0.1/auth", url_400),
+        );
+        let err_400 = tm_400
+            .post_token_form(&[("grant_type", "refresh_token")], &[secret])
+            .await
+            .err()
+            .expect("expected 400 error");
+        s400.await.unwrap();
+        match err_400 {
+            TaskMeshError::Auth(message) => {
+                assert!(message.contains("invalid_grant"));
+                assert!(!message.contains(secret));
+                assert!(message.contains("[REDACTED]"));
+            }
+            other => panic!("expected Auth error on 400 invalid_grant, got {other:?}"),
+        }
+
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let tm_net = TokenManager::with_endpoints(
+            "work",
+            store as Arc<dyn TokenStore>,
+            make_creds(secret),
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap(),
+            OAuthEndpoints::new(
+                "http://127.0.0.1/auth",
+                format!("http://{closed_addr}/token"),
+            ),
+        );
+        let err_net = tm_net
+            .post_token_form(&[("grant_type", "refresh_token")], &[secret])
+            .await
+            .err()
+            .expect("expected transport error");
+        assert!(
+            matches!(err_net, TaskMeshError::Http { status: None, .. }),
+            "expected Http(None) on transport error, got {err_net:?}"
+        );
     }
 }
