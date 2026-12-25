@@ -1,0 +1,26 @@
+name: Feature request
+description: Propose a change within TaskMesh's bidirectional sync scope
+labels:
+  - enhancement
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: Describe the task or workflow gap this proposal addresses.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe how TaskMesh should behave and how it fits existing CLI or sync contracts.
+    validations:
+      required: true
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope confirmation
+      options:
+        - label: This request fits bidirectional task synchronization and excludes one-way sync or Google Tasks list creation.
+          required: true
