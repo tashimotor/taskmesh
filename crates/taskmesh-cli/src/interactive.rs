@@ -1198,8 +1198,8 @@ async fn pick_endpoint_for_new_link(
                         &mut updated,
                         &conflict_id,
                         already_selected,
-                    ) {
-                        Ok(warning) => {
+                    )? {
+                        AttachOutcome::Attached { warning } => {
                             let added_labels = format_endpoint_list(already_selected);
                             println!(
                                 "Added {added_labels} to sync link '{conflict_id}' (next sync will run a full reconcile)."
@@ -1209,8 +1209,8 @@ async fn pick_endpoint_for_new_link(
                             }
                             return Ok(EndpointPickResult::AttachedToExisting(updated));
                         }
-                        Err(err) => {
-                            eprintln!("error: {err}");
+                        AttachOutcome::Conflict(message) => {
+                            eprintln!("error: {message}");
                             continue;
                         }
                     }
@@ -1245,12 +1245,18 @@ fn format_conflict_attach_label(conflict_id: &str, already_selected: &[GroupEndp
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AttachOutcome {
+    Attached { warning: Option<String> },
+    Conflict(String),
+}
+
 fn attach_endpoints_to_group_and_persist(
     paths: &AppPaths,
     config: &mut AppConfig,
     group_id: &str,
     new_endpoints: &[GroupEndpoint],
-) -> Result<Option<String>> {
+) -> Result<AttachOutcome> {
     let mut updated_group = config
         .groups
         .iter()
@@ -1260,7 +1266,7 @@ fn attach_endpoints_to_group_and_persist(
 
     for ep in new_endpoints {
         if let Some(conflict) = manage::find_conflicting_group(config, ep, None) {
-            return Err(TaskMeshError::Config(format!(
+            return Ok(AttachOutcome::Conflict(format!(
                 "{} is already linked in group '{}'",
                 manage::format_endpoint_label(ep),
                 conflict.id
@@ -1281,7 +1287,7 @@ fn attach_endpoints_to_group_and_persist(
         let _ = StateStore::open(&paths.state_db_path)?.reset_group_full_sync(group_id)?;
     }
 
-    Ok(warning)
+    Ok(AttachOutcome::Attached { warning })
 }
 
 async fn attach_endpoint_to_existing_group(
@@ -1307,8 +1313,8 @@ async fn attach_endpoint_to_existing_group(
             config,
             group_id,
             std::slice::from_ref(&new_ep),
-        ) {
-            Ok(warning) => {
+        )? {
+            AttachOutcome::Attached { warning } => {
                 println!(
                     "Added {} to sync link '{group_id}' (next sync will run a full reconcile).",
                     manage::format_endpoint_label(&new_ep)
@@ -1318,8 +1324,8 @@ async fn attach_endpoint_to_existing_group(
                 }
                 return Ok(PromptOutcome::Value(true));
             }
-            Err(err) => {
-                eprintln!("error: {err}");
+            AttachOutcome::Conflict(message) => {
+                eprintln!("error: {message}");
             }
         }
     }
@@ -2024,14 +2030,17 @@ mod tests {
             account: Some("other".to_string()),
             list: "Tasks".to_string(),
         };
-        let warning = attach_endpoints_to_group_and_persist(
+        let outcome = attach_endpoints_to_group_and_persist(
             &paths,
             &mut config,
             "existing",
             std::slice::from_ref(&drafted),
         )
         .unwrap();
-        assert!(warning.is_some());
+        assert!(matches!(
+            outcome,
+            AttachOutcome::Attached { warning: Some(_) }
+        ));
         assert_eq!(config.groups[0].endpoints.len(), 3);
         assert!(config.groups[0].endpoints.contains(&drafted));
 
@@ -2047,17 +2056,33 @@ mod tests {
         assert!(state.last_full_sync_at.is_none());
         assert_eq!(state.last_incremental_sync_at, Some(sync_time));
 
+        let conflict = attach_endpoints_to_group_and_persist(
+            &paths,
+            &mut config,
+            "existing",
+            std::slice::from_ref(&drafted),
+        )
+        .unwrap();
+        assert!(matches!(conflict, AttachOutcome::Conflict(_)));
+        let unchanged = AppConfig::load_from_path(&paths.config_path).unwrap();
+        assert_eq!(unchanged.groups[0].endpoints.len(), 3);
+
+        // State-store errors must propagate as Err rather than AttachOutcome::Conflict.
+        fs::write(&paths.state_db_path, b"not a sqlite database").unwrap();
+        let another = GroupEndpoint {
+            provider: ProviderKind::Google,
+            account: Some("extra".to_string()),
+            list: "Inbox".to_string(),
+        };
         assert!(
             attach_endpoints_to_group_and_persist(
                 &paths,
                 &mut config,
                 "existing",
-                std::slice::from_ref(&drafted),
+                std::slice::from_ref(&another),
             )
             .is_err()
         );
-        let unchanged = AppConfig::load_from_path(&paths.config_path).unwrap();
-        assert_eq!(unchanged.groups[0].endpoints.len(), 3);
 
         let _ = fs::remove_dir_all(&dir);
     }
