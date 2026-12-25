@@ -374,7 +374,7 @@ pub enum SubtasksSqliteMode {
 pub enum SnoozeSyncMode {
     #[default]
     Reschedule,
-    Ignore,
+    LocalOnly,
 }
 
 /// Validates that a Google account profile name matches ASCII `[a-zA-Z0-9_-]{1,64}`.
@@ -506,7 +506,7 @@ mod tests {
     fn multi_account_config_parses_and_merges_overrides() {
         let raw = r#"
 [sync]
-snooze_sync_mode = "ignore"
+snooze_sync_mode = "local_only"
 max_delete_ratio = 0.5
 
 [security]
@@ -542,7 +542,7 @@ endpoints = [
 ]
 "#;
         let cfg = AppConfig::parse_toml(raw).unwrap();
-        assert_eq!(cfg.sync.snooze_sync_mode, SnoozeSyncMode::Ignore);
+        assert_eq!(cfg.sync.snooze_sync_mode, SnoozeSyncMode::LocalOnly);
         assert_eq!(cfg.security.token_store, TokenStoreKind::File);
         assert_eq!(
             cfg.providers.apple.subtasks_sqlite,

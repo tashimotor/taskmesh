@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::error::{Result, TaskMeshError};
 use crate::model::{CanonicalTask, RecurrenceRule, SyncReport, TaskSchedule, TriggerKind};
@@ -179,9 +179,9 @@ impl StateStore {
 
     fn init(mut conn: Connection) -> Result<Self> {
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;",
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;",
         )?;
         run_migrations(&mut conn)?;
         Ok(Self {
@@ -533,28 +533,31 @@ impl StateStore {
 }
 
 fn run_migrations(conn: &mut Connection) -> Result<()> {
-    conn.execute_batch(
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             version INTEGER PRIMARY KEY,
             applied_at TEXT NOT NULL
         );",
     )?;
-    let current_version: i64 = conn.query_row(
+    let current_version: i64 = tx.query_row(
         "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
         [],
         |r| r.get(0),
     )?;
-    if current_version < SCHEMA_VERSION {
-        let tx = conn.transaction()?;
-        if current_version < 1 {
-            tx.execute_batch(MIGRATION_V1_SQL)?;
-            tx.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-                params![1_i64, format_ts(Utc::now())],
-            )?;
-        }
-        tx.commit()?;
+    if current_version > SCHEMA_VERSION {
+        return Err(TaskMeshError::Validation(format!(
+            "unsupported database schema version {current_version}; max supported is {SCHEMA_VERSION}"
+        )));
     }
+    if current_version < 1 {
+        tx.execute_batch(MIGRATION_V1_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![1_i64, format_ts(Utc::now())],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -865,15 +868,51 @@ mod tests {
         assert_eq!(store.schema_version().unwrap(), 1);
         drop(store);
 
-        // Re-opening runs migrations idempotently.
+        // Re-opening runs migrations idempotently and preserves connection pragmas.
         let store = StateStore::open(&db_path).unwrap();
         assert_eq!(store.schema_version().unwrap(), 1);
+        {
+            let conn = store.lock().unwrap();
+            let journal_mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            let busy_timeout: i64 = conn
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .unwrap();
+            let foreign_keys: i64 = conn
+                .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(journal_mode.to_lowercase(), "wal");
+            assert_eq!(busy_timeout, 5000);
+            assert_eq!(foreign_keys, 1);
+        }
+    }
 
-        let conn = Connection::open(&db_path).unwrap();
-        let journal_mode: String = conn
-            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+    #[test]
+    fn open_rejects_newer_schema_version() {
+        let dir = TempDir::new();
+        let db_path = dir.0.join("future.sqlite3");
+
+        let store = StateStore::open(&db_path).unwrap();
+        {
+            let conn = store.lock().unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                params![SCHEMA_VERSION + 1, format_ts(Utc::now())],
+            )
             .unwrap();
-        assert_eq!(journal_mode.to_lowercase(), "wal");
+        }
+        drop(store);
+
+        let err = match StateStore::open(&db_path) {
+            Ok(_) => panic!("expected error when schema version exceeds supported version"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("unsupported database schema version"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
