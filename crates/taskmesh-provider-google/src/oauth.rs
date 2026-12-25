@@ -144,7 +144,7 @@ pub fn build_authorization_url(
         .append_pair("code_challenge_method", pkce.method)
         .append_pair("state", state)
         .append_pair("access_type", "offline")
-        .append_pair("prompt", "consent");
+        .append_pair("prompt", "select_account consent");
     Ok(url)
 }
 
@@ -978,7 +978,10 @@ mod tests {
             params.get("access_type").map(String::as_str),
             Some("offline")
         );
-        assert_eq!(params.get("prompt").map(String::as_str), Some("consent"));
+        assert_eq!(
+            params.get("prompt").map(String::as_str),
+            Some("select_account consent")
+        );
     }
 
     #[test]

@@ -83,6 +83,18 @@ impl KeychainTokenStore {
             },
         )
     }
+
+    #[cfg(target_os = "macos")]
+    fn delete_secret(&self, key: &str, kind: &str, account: &str) -> Result<()> {
+        match security_framework::passwords::delete_generic_password(&self.service, key) {
+            Ok(()) => Ok(()),
+            Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(()),
+            Err(err) => Err(TaskMeshError::Auth(format!(
+                "failed to delete {kind} from Keychain for account '{account}' (OSStatus {})",
+                err.code()
+            ))),
+        }
+    }
 }
 
 impl Default for KeychainTokenStore {
@@ -128,14 +140,7 @@ impl TokenStore for KeychainTokenStore {
 
     fn delete_token(&self, account: &str) -> Result<()> {
         let key = token_account_key(account)?;
-        match security_framework::passwords::delete_generic_password(&self.service, &key) {
-            Ok(()) => Ok(()),
-            Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(()),
-            Err(err) => Err(TaskMeshError::Auth(format!(
-                "failed to delete token from Keychain for account '{account}' (OSStatus {})",
-                err.code()
-            ))),
-        }
+        self.delete_secret(&key, "token", account)
     }
 
     fn load_client_credentials(&self, account: &str) -> Result<Option<OAuthClientCredentials>> {
@@ -146,6 +151,11 @@ impl TokenStore for KeychainTokenStore {
     fn save_client_credentials(&self, account: &str, creds: &OAuthClientCredentials) -> Result<()> {
         let key = client_account_key(account)?;
         self.save_secret(&key, creds, "client credentials", account)
+    }
+
+    fn delete_client_credentials(&self, account: &str) -> Result<()> {
+        let key = client_account_key(account)?;
+        self.delete_secret(&key, "client credentials", account)
     }
 }
 
@@ -184,6 +194,13 @@ impl TokenStore for KeychainTokenStore {
         account: &str,
         _creds: &OAuthClientCredentials,
     ) -> Result<()> {
+        let _ = client_account_key(account)?;
+        Err(TaskMeshError::Auth(
+            "macOS Keychain is unavailable on this platform".to_string(),
+        ))
+    }
+
+    fn delete_client_credentials(&self, account: &str) -> Result<()> {
         let _ = client_account_key(account)?;
         Err(TaskMeshError::Auth(
             "macOS Keychain is unavailable on this platform".to_string(),
@@ -269,6 +286,8 @@ mod tests {
             let err = store.load_client_credentials(bad).unwrap_err();
             assert!(matches!(err, TaskMeshError::Config(_)));
             let err = store.save_client_credentials(bad, &creds).unwrap_err();
+            assert!(matches!(err, TaskMeshError::Config(_)));
+            let err = store.delete_client_credentials(bad).unwrap_err();
             assert!(matches!(err, TaskMeshError::Config(_)));
         }
     }

@@ -76,6 +76,7 @@ pub trait TokenStore: Send + Sync {
     fn delete_token(&self, account: &str) -> Result<()>;
     fn load_client_credentials(&self, account: &str) -> Result<Option<OAuthClientCredentials>>;
     fn save_client_credentials(&self, account: &str, creds: &OAuthClientCredentials) -> Result<()>;
+    fn delete_client_credentials(&self, account: &str) -> Result<()>;
 }
 
 /// Filesystem-backed token store isolating accounts into `token-{account}.json` and `client-{account}.json`.
@@ -137,6 +138,13 @@ impl FileTokenStore {
         })?;
         write_file_atomic(path, &bytes, true)
     }
+    fn delete_file(path: &Path) -> Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
 }
 
 impl TokenStore for FileTokenStore {
@@ -152,11 +160,7 @@ impl TokenStore for FileTokenStore {
 
     fn delete_token(&self, account: &str) -> Result<()> {
         let path = self.token_path(account)?;
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err.into()),
-        }
+        Self::delete_file(&path)
     }
 
     fn load_client_credentials(&self, account: &str) -> Result<Option<OAuthClientCredentials>> {
@@ -167,6 +171,11 @@ impl TokenStore for FileTokenStore {
     fn save_client_credentials(&self, account: &str, creds: &OAuthClientCredentials) -> Result<()> {
         let path = self.client_path(account)?;
         self.save_json(&path, creds, "client credentials", account)
+    }
+
+    fn delete_client_credentials(&self, account: &str) -> Result<()> {
+        let path = self.client_path(account)?;
+        Self::delete_file(&path)
     }
 }
 
@@ -215,6 +224,12 @@ impl TokenStore for MemoryTokenStore {
     fn save_client_credentials(&self, account: &str, creds: &OAuthClientCredentials) -> Result<()> {
         validate_account_name(account)?;
         Self::lock(&self.clients)?.insert(account.to_string(), creds.clone());
+        Ok(())
+    }
+
+    fn delete_client_credentials(&self, account: &str) -> Result<()> {
+        validate_account_name(account)?;
+        Self::lock(&self.clients)?.remove(account);
         Ok(())
     }
 }
@@ -397,6 +412,12 @@ mod tests {
         // Deleting missing token succeeds silently.
         store.delete_token("personal").unwrap();
         assert!(store.load_token("work").unwrap().is_some());
+
+        store.delete_client_credentials("personal").unwrap();
+        assert!(store.load_client_credentials("personal").unwrap().is_none());
+        // Deleting missing client credentials succeeds silently and leaves siblings untouched.
+        store.delete_client_credentials("personal").unwrap();
+        assert!(store.load_client_credentials("work").unwrap().is_some());
     }
 
     #[test]
@@ -417,6 +438,7 @@ mod tests {
                 assert!(store.delete_token(bad).is_err());
                 assert!(store.load_client_credentials(bad).is_err());
                 assert!(store.save_client_credentials(bad, &creds).is_err());
+                assert!(store.delete_client_credentials(bad).is_err());
             }
         }
     }
@@ -440,6 +462,14 @@ mod tests {
         store.delete_token("alpha").unwrap();
         assert!(store.load_token("alpha").unwrap().is_none());
         assert!(store.load_token("beta").unwrap().is_some());
+
+        store
+            .save_client_credentials("beta", &sample_creds("b"))
+            .unwrap();
+        store.delete_client_credentials("alpha").unwrap();
+        assert!(store.load_client_credentials("alpha").unwrap().is_none());
+        store.delete_client_credentials("alpha").unwrap();
+        assert!(store.load_client_credentials("beta").unwrap().is_some());
     }
 
     #[test]
