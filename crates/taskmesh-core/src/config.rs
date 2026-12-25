@@ -14,7 +14,7 @@ pub const DEFAULT_GOOGLE_ACCOUNT: &str = "default";
 pub const DEFAULT_GOOGLE_ENDPOINT: &str = "https://tasksmcp.googleapis.com/mcp/v1";
 pub const DEFAULT_GOOGLE_LIST: &str = "~default";
 pub const DEFAULT_APPLE_LIST: &str = "Google Tasks";
-pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 60;
+pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 180;
 pub const DEFAULT_FULL_SYNC_INTERVAL_HOURS: u64 = 6;
 pub const DEFAULT_DEBOUNCE_MS: u64 = 1500;
 pub const DEFAULT_MAX_DELETES_PER_CYCLE: usize = 20;
@@ -623,7 +623,7 @@ mod tests {
     #[test]
     fn empty_toml_uses_expected_defaults() {
         let cfg = AppConfig::parse_toml("").unwrap();
-        assert_eq!(cfg.sync.poll_interval_secs, 60);
+        assert_eq!(cfg.sync.poll_interval_secs, 180);
         assert_eq!(cfg.sync.full_sync_interval_hours, 6);
         assert_eq!(cfg.sync.debounce_ms, 1500);
         assert_eq!(cfg.sync.conflict_policy, ConflictPolicy::NewestWins);

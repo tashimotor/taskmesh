@@ -412,6 +412,33 @@ impl McpClient {
             }
 
             if status == 429 || (500..=599).contains(&status) {
+                if status == 429 {
+                    let body_text = resp.text().await.unwrap_or_default();
+                    let detail = extract_http_error_detail(&body_text, &access_token);
+                    let is_daily_quota = detail.as_deref().is_some_and(is_daily_quota_error);
+                    if !is_daily_quota && attempt < self.max_retries {
+                        let delay = self.backoff_delay(attempt, Some(&headers));
+                        warn!(
+                            account = %self.token_manager.account(),
+                            status,
+                            attempt,
+                            delay_ms = delay.as_millis() as u64,
+                            "retryable MCP HTTP status; backing off"
+                        );
+                        tokio::time::sleep(delay).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    let message = match detail {
+                        Some(text) => format!("MCP request failed with HTTP {status}: {text}"),
+                        None => format!("MCP request failed with HTTP {status}"),
+                    };
+                    return Err(TaskMeshError::Http {
+                        status: Some(status),
+                        message,
+                    });
+                }
+
                 if attempt < self.max_retries {
                     let delay = self.backoff_delay(attempt, Some(&headers));
                     warn!(
@@ -695,25 +722,55 @@ fn collect_content_text(result: &Value) -> String {
 
 const MAX_HTTP_ERROR_DETAIL_CHARS: usize = 300;
 
+fn is_daily_quota_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    [
+        "daily free requests",
+        "requests per day",
+        "daily limit",
+        "daily quota",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 fn extract_http_error_detail(body: &str, access_token: &str) -> Option<String> {
-    let raw = if let Ok(val) = serde_json::from_str::<Value>(body)
-        && let Some(err) = val.get("error")
-    {
-        let status = err
-            .get("status")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let message = err
-            .get("message")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        match (status, message) {
-            (Some(st), Some(msg)) => format!("{st}: {msg}"),
-            (None, Some(msg)) => msg.to_string(),
-            (Some(st), None) => st.to_string(),
-            (None, None) => return None,
+    let raw = if let Ok(val) = serde_json::from_str::<Value>(body) {
+        if let Some(err) = val.get("error") {
+            let status = err
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let message = err
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (status, message) {
+                (Some(st), Some(msg)) => format!("{st}: {msg}"),
+                (None, Some(msg)) => msg.to_string(),
+                (Some(st), None) => st.to_string(),
+                (None, None) => return None,
+            }
+        } else if let Some(items) = val
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(Value::as_array)
+        {
+            let parts: Vec<&str> = items
+                .iter()
+                .filter_map(|item| item.get("text").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                body.split_whitespace().collect::<Vec<_>>().join(" ")
+            } else {
+                parts.join("; ")
+            }
+        } else {
+            body.split_whitespace().collect::<Vec<_>>().join(" ")
         }
     } else {
         body.split_whitespace().collect::<Vec<_>>().join(" ")

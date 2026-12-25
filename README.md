@@ -26,7 +26,7 @@ The example below matches the schema and defaults in `crates/taskmesh-core/src/c
 
 ```toml
 [sync]
-poll_interval_secs = 60
+poll_interval_secs = 180
 full_sync_interval_hours = 6
 debounce_ms = 1500
 conflict_policy = "newest_wins" # "newest_wins" | "google_wins" | "apple_wins"

@@ -1358,3 +1358,124 @@ async fn http_429_surfaces_sanitized_json_error_detail_and_redacts_token() {
         other => panic!("expected Http 429 error, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn http_429_daily_quota_jsonrpc_fails_fast_without_retrying_and_extracts_clean_text() {
+    let store = Arc::new(MemoryTokenStore::new());
+    store
+        .save_token("default", &sample_token("tok-1", Some("ref-1"), 3600))
+        .unwrap();
+
+    let hits = Arc::new(Mutex::new(0usize));
+    let hits_ref = Arc::clone(&hits);
+    let server = MockServer::spawn(move |_req| {
+        *hits_ref.lock().unwrap() += 1;
+        MockResponse::json(
+            429,
+            json!({
+                "id": 2,
+                "jsonrpc": "2.0",
+                "result": {
+                    "content": [{
+                        "text": "Quota exceeded for quota metric 'Daily Free Requests' and limit 'Requests per day' of service 'tasksmcp.googleapis.com' for consumer 'project_number:123'.",
+                        "type": "text"
+                    }],
+                    "isError": true
+                }
+            }),
+        )
+    });
+
+    let tm = make_token_manager(
+        "default",
+        store,
+        server.url("/token"),
+        sample_creds("default"),
+    );
+    let client = McpClientBuilder::new(server.url("/mcp/v1"), tm)
+        .max_retries(3)
+        .retry_base_delay(Duration::from_millis(1))
+        .build()
+        .unwrap();
+
+    let err = client.initialize().await.unwrap_err();
+    assert_eq!(*hits.lock().unwrap(), 1, "daily quota 429 must not retry");
+    match err {
+        TaskMeshError::Http { status, message } => {
+            assert_eq!(status, Some(429));
+            assert!(
+                message.contains("Quota exceeded for quota metric 'Daily Free Requests'"),
+                "missing clean detail in: {message}"
+            );
+            assert!(
+                !message.contains("jsonrpc"),
+                "raw JSON-RPC wrapper leaked into: {message}"
+            );
+        }
+        other => panic!("expected Http 429 error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn ensure_container_skips_list_call_for_default_and_caches_named_lists() {
+    let store = Arc::new(MemoryTokenStore::new());
+    store
+        .save_token("default", &sample_token("tok-1", Some("ref-1"), 3600))
+        .unwrap();
+
+    let list_calls = Arc::new(Mutex::new(0usize));
+    let list_calls_ref = Arc::clone(&list_calls);
+    let server = MockServer::spawn(move |req| {
+        let body = req.json_body();
+        match body.get("method").and_then(Value::as_str) {
+            Some("initialize") => init_response(body["id"].clone(), "sess-cache", "2025-03-26"),
+            Some("notifications/initialized") => MockResponse::empty(202),
+            Some("tools/call") => {
+                assert_eq!(body["params"]["name"], "list_task_lists");
+                *list_calls_ref.lock().unwrap() += 1;
+                MockResponse::json(
+                    200,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {
+                            "structuredContent": {
+                                "taskLists": [
+                                    { "id": "list-work", "title": "Work" }
+                                ],
+                                "hasMoreItems": false
+                            }
+                        }
+                    }),
+                )
+            }
+            other => panic!("unexpected method: {other:?}"),
+        }
+    });
+
+    let tm = make_token_manager(
+        "default",
+        store,
+        server.url("/token"),
+        sample_creds("default"),
+    );
+    let provider =
+        GoogleTasksMcpProvider::new("default", make_mcp_client(server.url("/mcp/v1"), tm)).unwrap();
+
+    let def = provider.ensure_container("~default").await.unwrap();
+    assert_eq!(def.id, "~default");
+    assert!(def.is_default);
+    assert_eq!(*list_calls.lock().unwrap(), 0);
+
+    let first = provider.ensure_container("Work").await.unwrap();
+    assert_eq!(first.id, "list-work");
+    assert_eq!(*list_calls.lock().unwrap(), 1);
+
+    let second = provider.ensure_container("Work").await.unwrap();
+    assert_eq!(second.id, "list-work");
+    assert_eq!(*list_calls.lock().unwrap(), 1);
+
+    let missing = provider.ensure_container("Missing").await.unwrap_err();
+    assert!(matches!(missing, TaskMeshError::NotFound(_)));
+    assert_eq!(*list_calls.lock().unwrap(), 2);
+}
