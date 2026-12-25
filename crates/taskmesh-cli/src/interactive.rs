@@ -1171,26 +1171,48 @@ async fn pick_endpoint_for_new_link(
                 "{} is already linked in group '{conflict_id}'.",
                 manage::format_endpoint_label(&endpoint)
             );
+            let attach_label = format_conflict_attach_label(&conflict_id, already_selected);
             let options = vec![
                 MenuOption::new(ConflictAction::PickDifferent, "Pick a different list"),
-                MenuOption::new(
-                    ConflictAction::AttachToExisting,
-                    format!("Attach another endpoint to '{conflict_id}'"),
-                ),
+                MenuOption::new(ConflictAction::AttachToExisting, attach_label),
                 MenuOption::new(ConflictAction::Cancel, "Cancel"),
             ];
             match prompt_select("How would you like to proceed?", options)? {
                 PromptOutcome::Value(ConflictAction::PickDifferent) => continue,
                 PromptOutcome::Value(ConflictAction::AttachToExisting) => {
                     let mut updated = config.clone();
-                    match attach_endpoint_to_existing_group(paths, &mut updated, &conflict_id)
-                        .await?
-                    {
-                        PromptOutcome::Value(true) => {
+                    if already_selected.is_empty() {
+                        match attach_endpoint_to_existing_group(paths, &mut updated, &conflict_id)
+                            .await?
+                        {
+                            PromptOutcome::Value(true) => {
+                                return Ok(EndpointPickResult::AttachedToExisting(updated));
+                            }
+                            PromptOutcome::Value(false) | PromptOutcome::Back => continue,
+                            PromptOutcome::Exit => return Ok(EndpointPickResult::Exit),
+                        }
+                    }
+
+                    match attach_endpoints_to_group_and_persist(
+                        paths,
+                        &mut updated,
+                        &conflict_id,
+                        already_selected,
+                    ) {
+                        Ok(warning) => {
+                            let added_labels = format_endpoint_list(already_selected);
+                            println!(
+                                "Added {added_labels} to sync link '{conflict_id}' (next sync will run a full reconcile)."
+                            );
+                            if let Some(warn) = warning {
+                                eprintln!("warning: {warn}");
+                            }
                             return Ok(EndpointPickResult::AttachedToExisting(updated));
                         }
-                        PromptOutcome::Value(false) | PromptOutcome::Back => continue,
-                        PromptOutcome::Exit => return Ok(EndpointPickResult::Exit),
+                        Err(err) => {
+                            eprintln!("error: {err}");
+                            continue;
+                        }
                     }
                 }
                 PromptOutcome::Value(ConflictAction::Cancel) | PromptOutcome::Back => {
@@ -1204,18 +1226,69 @@ async fn pick_endpoint_for_new_link(
     }
 }
 
-async fn attach_endpoint_to_existing_group(
+fn format_endpoint_list(endpoints: &[GroupEndpoint]) -> String {
+    endpoints
+        .iter()
+        .map(manage::format_endpoint_label)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_conflict_attach_label(conflict_id: &str, already_selected: &[GroupEndpoint]) -> String {
+    if already_selected.is_empty() {
+        format!("Attach another endpoint to '{conflict_id}'")
+    } else {
+        format!(
+            "Attach {} to '{conflict_id}'",
+            format_endpoint_list(already_selected)
+        )
+    }
+}
+
+fn attach_endpoints_to_group_and_persist(
     paths: &AppPaths,
     config: &mut AppConfig,
     group_id: &str,
-) -> Result<PromptOutcome<bool>> {
-    let existing_group = config
+    new_endpoints: &[GroupEndpoint],
+) -> Result<Option<String>> {
+    let mut updated_group = config
         .groups
         .iter()
         .find(|group| group.id == group_id)
         .cloned()
         .ok_or_else(|| TaskMeshError::NotFound(format!("sync group '{group_id}'")))?;
 
+    for ep in new_endpoints {
+        if let Some(conflict) = manage::find_conflicting_group(config, ep, None) {
+            return Err(TaskMeshError::Config(format!(
+                "{} is already linked in group '{}'",
+                manage::format_endpoint_label(ep),
+                conflict.id
+            )));
+        }
+        updated_group.endpoints.push(ep.clone());
+    }
+
+    let warning =
+        manage::is_same_kind_directional_delete_warning(&updated_group, config.sync.delete_policy);
+
+    let mut next_config = config.clone();
+    next_config.update_group(updated_group)?;
+    next_config.save_to_path(&paths.config_path)?;
+    *config = next_config;
+
+    if paths.state_db_path.exists() {
+        let _ = StateStore::open(&paths.state_db_path)?.reset_group_full_sync(group_id)?;
+    }
+
+    Ok(warning)
+}
+
+async fn attach_endpoint_to_existing_group(
+    paths: &AppPaths,
+    config: &mut AppConfig,
+    group_id: &str,
+) -> Result<PromptOutcome<bool>> {
     loop {
         let new_ep = match pick_endpoint(
             paths,
@@ -1229,39 +1302,26 @@ async fn attach_endpoint_to_existing_group(
             PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
         };
 
-        if let Some(conflict) = manage::find_conflicting_group(config, &new_ep, None) {
-            eprintln!(
-                "error: {} is already linked in group '{}'",
-                manage::format_endpoint_label(&new_ep),
-                conflict.id
-            );
-            continue;
+        match attach_endpoints_to_group_and_persist(
+            paths,
+            config,
+            group_id,
+            std::slice::from_ref(&new_ep),
+        ) {
+            Ok(warning) => {
+                println!(
+                    "Added {} to sync link '{group_id}' (next sync will run a full reconcile).",
+                    manage::format_endpoint_label(&new_ep)
+                );
+                if let Some(warn) = warning {
+                    eprintln!("warning: {warn}");
+                }
+                return Ok(PromptOutcome::Value(true));
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+            }
         }
-
-        let mut updated_group = existing_group;
-        updated_group.endpoints.push(new_ep.clone());
-        let warning = manage::is_same_kind_directional_delete_warning(
-            &updated_group,
-            config.sync.delete_policy,
-        );
-
-        let mut next_config = config.clone();
-        next_config.update_group(updated_group)?;
-        next_config.save_to_path(&paths.config_path)?;
-        *config = next_config;
-
-        if paths.state_db_path.exists() {
-            let _ = StateStore::open(&paths.state_db_path)?.reset_group_full_sync(group_id)?;
-        }
-
-        println!(
-            "Added {} to sync link '{group_id}' (next sync will run a full reconcile).",
-            manage::format_endpoint_label(&new_ep)
-        );
-        if let Some(warn) = warning {
-            eprintln!("warning: {warn}");
-        }
-        return Ok(PromptOutcome::Value(true));
     }
 }
 
@@ -1862,14 +1922,144 @@ mod tests {
         assert!(map_inquire_result::<()>(Err(InquireError::NotTTY)).is_err());
 
         let plain = build_render_config(true);
+        assert!(!plain.prompt_prefix.content.trim().is_empty());
         assert!(plain.prompt_prefix.style.fg.is_none());
+        assert!(plain.prompt_prefix.style.bg.is_none());
+        assert!(!plain.highlighted_option_prefix.content.trim().is_empty());
         assert!(plain.highlighted_option_prefix.style.fg.is_none());
+        assert!(plain.highlighted_option_prefix.style.bg.is_none());
         assert!(plain.selected_option.is_none());
 
         let colored = build_render_config(false);
         assert!(colored.prompt_prefix.style.fg.is_some());
         assert!(colored.highlighted_option_prefix.style.fg.is_some());
         assert!(colored.selected_option.is_some());
+    }
+
+    #[test]
+    fn conflict_attach_label_uses_drafted_endpoints_when_present() {
+        let ep_a = GroupEndpoint {
+            provider: ProviderKind::Google,
+            account: Some("personal".to_string()),
+            list: "Work".to_string(),
+        };
+        let ep_b = GroupEndpoint {
+            provider: ProviderKind::Apple,
+            account: None,
+            list: "Work".to_string(),
+        };
+
+        assert_eq!(
+            format_conflict_attach_label("work-sync", &[]),
+            "Attach another endpoint to 'work-sync'"
+        );
+        assert_eq!(
+            format_conflict_attach_label("work-sync", std::slice::from_ref(&ep_a)),
+            "Attach google:personal [Work] to 'work-sync'"
+        );
+        assert_eq!(
+            format_conflict_attach_label("work-sync", &[ep_a, ep_b]),
+            "Attach google:personal [Work], apple [Work] to 'work-sync'"
+        );
+    }
+
+    #[test]
+    fn attach_endpoints_to_group_persists_drafted_endpoint_and_resets_state() {
+        use chrono::{TimeZone, Utc};
+        use taskmesh_core::config::DeletePolicy;
+        use taskmesh_core::store::GroupState;
+
+        let dir = std::env::temp_dir().join(format!(
+            "taskmesh-interactive-attach-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = AppPaths {
+            config_path: dir.join("config.toml"),
+            data_dir: dir.join("data"),
+            state_db_path: dir.join("data").join("state.sqlite3"),
+            log_dir: dir.join("logs"),
+        };
+
+        let mut config = AppConfig::empty();
+        config.sync.delete_policy = DeletePolicy::GoogleToApple;
+        config
+            .add_group(SyncGroupConfig {
+                id: "existing".to_string(),
+                only_scheduled: false,
+                include_completed: true,
+                endpoints: vec![
+                    GroupEndpoint {
+                        provider: ProviderKind::Google,
+                        account: Some("personal".to_string()),
+                        list: "~default".to_string(),
+                    },
+                    GroupEndpoint {
+                        provider: ProviderKind::Google,
+                        account: Some("work".to_string()),
+                        list: "~default".to_string(),
+                    },
+                ],
+            })
+            .unwrap();
+        config.save_to_path(&paths.config_path).unwrap();
+
+        let sync_time = Utc.with_ymd_and_hms(2026, 12, 25, 11, 0, 0).unwrap();
+        let store = StateStore::open(&paths.state_db_path).unwrap();
+        store
+            .update_group_state(&GroupState {
+                id: "existing".to_string(),
+                last_full_sync_at: Some(sync_time),
+                last_incremental_sync_at: Some(sync_time),
+                last_successful_sync_at: Some(sync_time),
+                updated_at: sync_time,
+            })
+            .unwrap();
+        drop(store);
+
+        let drafted = GroupEndpoint {
+            provider: ProviderKind::Google,
+            account: Some("other".to_string()),
+            list: "Tasks".to_string(),
+        };
+        let warning = attach_endpoints_to_group_and_persist(
+            &paths,
+            &mut config,
+            "existing",
+            std::slice::from_ref(&drafted),
+        )
+        .unwrap();
+        assert!(warning.is_some());
+        assert_eq!(config.groups[0].endpoints.len(), 3);
+        assert!(config.groups[0].endpoints.contains(&drafted));
+
+        let reloaded = AppConfig::load_from_path(&paths.config_path).unwrap();
+        assert_eq!(reloaded.groups[0].endpoints.len(), 3);
+        assert!(reloaded.groups[0].endpoints.contains(&drafted));
+
+        let state = StateStore::open(&paths.state_db_path)
+            .unwrap()
+            .get_group_state("existing")
+            .unwrap()
+            .unwrap();
+        assert!(state.last_full_sync_at.is_none());
+        assert_eq!(state.last_incremental_sync_at, Some(sync_time));
+
+        assert!(
+            attach_endpoints_to_group_and_persist(
+                &paths,
+                &mut config,
+                "existing",
+                std::slice::from_ref(&drafted),
+            )
+            .is_err()
+        );
+        let unchanged = AppConfig::load_from_path(&paths.config_path).unwrap();
+        assert_eq!(unchanged.groups[0].endpoints.len(), 3);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
