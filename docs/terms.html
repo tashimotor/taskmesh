@@ -9,8 +9,17 @@
 </head>
 <body>
   <header class="site-header">
-    <div class="header-inner">
-      <a class="brand" href="./">TaskTwine</a>
+    <div class="header-inner header-inner--doc">
+      <div class="brand-group">
+        <a class="brand" href="./">
+          <svg class="brand-mark" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M3 14c3.5 0 3.5-8 7-8s3.5 8 7 8"/>
+            <path d="M3 6c3.5 0 3.5 8 7 8s3.5-8 7-8" opacity="0.55"/>
+          </svg>
+          <span>TaskTwine</span>
+        </a>
+        <span class="brand-badge">macOS · Rust</span>
+      </div>
       <nav class="site-nav" aria-label="Primary">
         <a href="./">Home</a>
         <a href="./privacy.html">Privacy Policy</a>
@@ -20,48 +29,48 @@
     </div>
   </header>
 
-  <main class="page-main">
+  <main class="page-main page-main--doc">
     <div class="doc-header">
       <h1>Terms of service</h1>
       <p class="doc-meta">Effective date: December 27, 2026</p>
     </div>
 
-    <section aria-labelledby="license-heading">
+    <section class="doc-section" aria-labelledby="license-heading">
       <h2 id="license-heading">Open-source license</h2>
       <p>
         TaskTwine is open-source software dual-licensed under the <a href="https://github.com/tashimotor/tasktwine/blob/main/LICENSE-MIT">MIT License</a> or the <a href="https://github.com/tashimotor/tasktwine/blob/main/LICENSE-APACHE">Apache License, Version 2.0</a>, at your option. Your right to copy, modify, redistribute, and run the software follows those licenses.
       </p>
     </section>
 
-    <section aria-labelledby="warranty-heading">
+    <section class="doc-section" aria-labelledby="warranty-heading">
       <h2 id="warranty-heading">No warranty and liability</h2>
       <p>
         TaskTwine is provided "as is", without warranty of any kind, express or implied, as set out in the MIT and Apache-2.0 license texts. Authors and contributors are not liable for data loss, missed notifications, unexpected task modifications, or damages arising from using the software. Maintain backups of important task lists and review synchronization settings (including <code>delete_policy</code>, <code>conflict_policy</code>, <code>max_deletes_per_cycle</code>, <code>max_delete_ratio</code>, and <code>--dry-run</code>) before enabling automated runs.
       </p>
     </section>
 
-    <section aria-labelledby="accounts-heading">
+    <section class="doc-section" aria-labelledby="accounts-heading">
       <h2 id="accounts-heading">User accounts and credentials</h2>
       <p>
         TaskTwine runs locally under your own Google account and macOS user profile. You are responsible for securing your Mac, your Keychain or <code>0600</code> token files, and any Google Cloud OAuth client credentials that you supply or import via <code>tasktwine init --client-secret</code>, <code>config.toml</code>, or environment variables.
       </p>
     </section>
 
-    <section aria-labelledby="third-party-heading">
+    <section class="doc-section" aria-labelledby="third-party-heading">
       <h2 id="third-party-heading">Third-party services and compliance</h2>
       <p>
         Using TaskTwine with Google Tasks requires compliance with the <a href="https://developers.google.com/terms">Google APIs Terms of Service</a> and related Google account terms. Use of Apple Reminders depends on macOS and EventKit permissions that you manage locally. TaskTwine carries no affiliation with, endorsement by, or warranty from Google LLC or Apple Inc.
       </p>
     </section>
 
-    <section aria-labelledby="data-heading">
+    <section class="doc-section" aria-labelledby="data-heading">
       <h2 id="data-heading">Privacy</h2>
       <p>
         The <a href="./privacy.html">Privacy Policy</a> describes how TaskTwine accesses, stores, and removes local and Google Tasks data.
       </p>
     </section>
 
-    <section aria-labelledby="updates-heading">
+    <section class="doc-section" aria-labelledby="updates-heading">
       <h2 id="updates-heading">Changes and contact</h2>
       <p>
         Updates to these terms appear on this page and in the GitHub repository with an updated effective date. Questions or reports can be submitted through <a href="https://github.com/tashimotor/tasktwine/issues">GitHub Issues</a>.
@@ -70,8 +79,8 @@
   </main>
 
   <footer class="site-footer">
-    <div class="footer-inner">
-      <span>TaskTwine is dual-licensed under MIT OR Apache-2.0.</span>
+    <div class="footer-inner footer-inner--doc">
+      <span>TaskTwine · MIT OR Apache-2.0</span>
       <div class="footer-links">
         <a href="./">Home</a>
         <a href="./privacy.html">Privacy Policy</a>
