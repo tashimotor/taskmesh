@@ -1118,37 +1118,7 @@ pub(crate) async fn run_link_builder_outcome(
         PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
     };
 
-    let (only_scheduled, include_completed) = match prompt_confirm(
-        "Customize filters (only scheduled / completed tasks)?",
-        false,
-    )? {
-        PromptOutcome::Value(true) => {
-            let only_scheduled = match prompt_confirm(
-                "Sync only tasks with a due date or scheduled time?",
-                false,
-            )? {
-                PromptOutcome::Value(val) => val,
-                PromptOutcome::Back => return Ok(PromptOutcome::Back),
-                PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
-            };
-            let include_completed = match prompt_confirm("Include completed tasks?", true)? {
-                PromptOutcome::Value(val) => val,
-                PromptOutcome::Back => return Ok(PromptOutcome::Back),
-                PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
-            };
-            (only_scheduled, include_completed)
-        }
-        PromptOutcome::Value(false) => (false, true),
-        PromptOutcome::Back => return Ok(PromptOutcome::Back),
-        PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
-    };
-
-    let group = SyncGroupConfig {
-        id: group_id,
-        only_scheduled,
-        include_completed,
-        endpoints,
-    };
+    let group = build_default_sync_group(group_id, endpoints);
     let warning =
         manage::is_same_kind_directional_delete_warning(&group, next_config.sync.delete_policy);
 
@@ -1164,10 +1134,53 @@ pub(crate) async fn run_link_builder_outcome(
         .map(manage::format_endpoint_label)
         .collect();
     println!("Saved sync link '{}' ({})", group.id, labels.join(" <-> "));
+    println!(
+        "Syncing all tasks by default (scheduled, undated, and completed). Adjust filters anytime in 'Edit or remove sync link'."
+    );
     if let Some(warn) = warning {
         eprintln!("warning: {warn}");
     }
     Ok(PromptOutcome::Value(true))
+}
+
+fn build_default_sync_group(id: String, endpoints: Vec<GroupEndpoint>) -> SyncGroupConfig {
+    SyncGroupConfig {
+        id,
+        only_scheduled: false,
+        include_completed: true,
+        endpoints,
+    }
+}
+
+fn update_group_filters_and_persist(
+    paths: &AppPaths,
+    config: &mut AppConfig,
+    group_id: &str,
+    only_scheduled: bool,
+    include_completed: bool,
+) -> Result<bool> {
+    let existing = config
+        .groups
+        .iter()
+        .find(|group| group.id == group_id)
+        .ok_or_else(|| TaskMeshError::NotFound(format!("sync group '{group_id}'")))?;
+    let relaxed = (existing.only_scheduled && !only_scheduled)
+        || (!existing.include_completed && include_completed);
+
+    let mut updated_group = existing.clone();
+    updated_group.only_scheduled = only_scheduled;
+    updated_group.include_completed = include_completed;
+
+    let mut next_config = config.clone();
+    next_config.update_group(updated_group)?;
+    next_config.save_to_path(&paths.config_path)?;
+    *config = next_config;
+
+    if relaxed && paths.state_db_path.exists() {
+        StateStore::open(&paths.state_db_path)?.reset_group_full_sync(group_id)
+    } else {
+        Ok(false)
+    }
 }
 
 enum EndpointPickResult {
@@ -1612,13 +1625,26 @@ async fn run_edit_single_link(
             MenuOption::new(EditLinkAction::RemoveEndpoint, "Remove endpoint"),
             MenuOption::new(
                 EditLinkAction::ToggleOnlyScheduled,
-                format!("Toggle only_scheduled (currently {})", group.only_scheduled),
+                format!(
+                    "Toggle only_scheduled (currently {}: {})",
+                    group.only_scheduled,
+                    if group.only_scheduled {
+                        "scheduled tasks only"
+                    } else {
+                        "all tasks, including undated"
+                    }
+                ),
             ),
             MenuOption::new(
                 EditLinkAction::ToggleIncludeCompleted,
                 format!(
-                    "Toggle include_completed (currently {})",
-                    group.include_completed
+                    "Toggle include_completed (currently {}: {})",
+                    group.include_completed,
+                    if group.include_completed {
+                        "including completed"
+                    } else {
+                        "open tasks only"
+                    }
                 ),
             ),
             MenuOption::new(EditLinkAction::RemoveEntireLink, "Remove entire link"),
@@ -1692,26 +1718,38 @@ async fn run_edit_single_link(
                 }
             }
             EditLinkAction::ToggleOnlyScheduled => {
-                let mut updated_group = group;
-                updated_group.only_scheduled = !updated_group.only_scheduled;
-                let next_val = updated_group.only_scheduled;
-                let mut next_config = config.clone();
-                next_config.update_group(updated_group)?;
-                next_config.save_to_path(&paths.config_path)?;
-                *config = next_config;
+                let next_val = !group.only_scheduled;
+                let reset = update_group_filters_and_persist(
+                    paths,
+                    config,
+                    group_id,
+                    next_val,
+                    group.include_completed,
+                )?;
                 mutated = true;
-                println!("Set only_scheduled={next_val} on '{group_id}'.");
+                let suffix = if reset {
+                    " (next sync will run a full reconcile)"
+                } else {
+                    ""
+                };
+                println!("Set only_scheduled={next_val} on '{group_id}'{suffix}.");
             }
             EditLinkAction::ToggleIncludeCompleted => {
-                let mut updated_group = group;
-                updated_group.include_completed = !updated_group.include_completed;
-                let next_val = updated_group.include_completed;
-                let mut next_config = config.clone();
-                next_config.update_group(updated_group)?;
-                next_config.save_to_path(&paths.config_path)?;
-                *config = next_config;
+                let next_val = !group.include_completed;
+                let reset = update_group_filters_and_persist(
+                    paths,
+                    config,
+                    group_id,
+                    group.only_scheduled,
+                    next_val,
+                )?;
                 mutated = true;
-                println!("Set include_completed={next_val} on '{group_id}'.");
+                let suffix = if reset {
+                    " (next sync will run a full reconcile)"
+                } else {
+                    ""
+                };
+                println!("Set include_completed={next_val} on '{group_id}'{suffix}.");
             }
             EditLinkAction::RemoveEntireLink => {
                 let confirm_msg = format!(
@@ -2130,6 +2168,164 @@ mod tests {
             .is_err()
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_sync_group_includes_all_schedules_and_completed() {
+        let endpoints = vec![
+            GroupEndpoint {
+                provider: ProviderKind::Google,
+                account: Some("personal".to_string()),
+                list: "~default".to_string(),
+            },
+            GroupEndpoint {
+                provider: ProviderKind::Apple,
+                account: None,
+                list: "Personal".to_string(),
+            },
+        ];
+        let group = build_default_sync_group("personal".to_string(), endpoints.clone());
+        assert_eq!(group.id, "personal");
+        assert!(!group.only_scheduled);
+        assert!(group.include_completed);
+        assert_eq!(group.endpoints, endpoints);
+    }
+
+    #[test]
+    fn update_group_filters_resets_full_sync_only_when_relaxing_filters() {
+        use chrono::{TimeZone, Utc};
+        use taskmesh_core::store::GroupState;
+
+        let dir = std::env::temp_dir().join(format!(
+            "taskmesh-interactive-filters-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = AppPaths {
+            config_path: dir.join("config.toml"),
+            data_dir: dir.join("data"),
+            state_db_path: dir.join("data").join("state.sqlite3"),
+            log_dir: dir.join("logs"),
+        };
+
+        let mut config = AppConfig::empty();
+        config
+            .add_group(build_default_sync_group(
+                "personal".to_string(),
+                vec![
+                    GroupEndpoint {
+                        provider: ProviderKind::Google,
+                        account: Some("personal".to_string()),
+                        list: "~default".to_string(),
+                    },
+                    GroupEndpoint {
+                        provider: ProviderKind::Apple,
+                        account: None,
+                        list: "Personal".to_string(),
+                    },
+                ],
+            ))
+            .unwrap();
+        config.save_to_path(&paths.config_path).unwrap();
+
+        let sync_time = Utc.with_ymd_and_hms(2026, 12, 26, 12, 0, 0).unwrap();
+        let store = StateStore::open(&paths.state_db_path).unwrap();
+        store
+            .update_group_state(&GroupState {
+                id: "personal".to_string(),
+                last_full_sync_at: Some(sync_time),
+                last_incremental_sync_at: Some(sync_time),
+                last_successful_sync_at: Some(sync_time),
+                updated_at: sync_time,
+            })
+            .unwrap();
+
+        let reset =
+            update_group_filters_and_persist(&paths, &mut config, "personal", true, true).unwrap();
+        assert!(!reset);
+        assert!(
+            AppConfig::load_from_path(&paths.config_path)
+                .unwrap()
+                .groups[0]
+                .only_scheduled
+        );
+        assert_eq!(
+            store
+                .get_group_state("personal")
+                .unwrap()
+                .unwrap()
+                .last_full_sync_at,
+            Some(sync_time)
+        );
+
+        let reset =
+            update_group_filters_and_persist(&paths, &mut config, "personal", false, true).unwrap();
+        assert!(reset);
+        assert!(
+            !AppConfig::load_from_path(&paths.config_path)
+                .unwrap()
+                .groups[0]
+                .only_scheduled
+        );
+        assert!(
+            store
+                .get_group_state("personal")
+                .unwrap()
+                .unwrap()
+                .last_full_sync_at
+                .is_none()
+        );
+
+        store
+            .update_group_state(&GroupState {
+                id: "personal".to_string(),
+                last_full_sync_at: Some(sync_time),
+                last_incremental_sync_at: Some(sync_time),
+                last_successful_sync_at: Some(sync_time),
+                updated_at: sync_time,
+            })
+            .unwrap();
+
+        let reset = update_group_filters_and_persist(&paths, &mut config, "personal", false, false)
+            .unwrap();
+        assert!(!reset);
+        assert!(
+            !AppConfig::load_from_path(&paths.config_path)
+                .unwrap()
+                .groups[0]
+                .include_completed
+        );
+        assert_eq!(
+            store
+                .get_group_state("personal")
+                .unwrap()
+                .unwrap()
+                .last_full_sync_at,
+            Some(sync_time)
+        );
+
+        let reset =
+            update_group_filters_and_persist(&paths, &mut config, "personal", false, true).unwrap();
+        assert!(reset);
+        assert!(
+            AppConfig::load_from_path(&paths.config_path)
+                .unwrap()
+                .groups[0]
+                .include_completed
+        );
+        assert!(
+            store
+                .get_group_state("personal")
+                .unwrap()
+                .unwrap()
+                .last_full_sync_at
+                .is_none()
+        );
+
+        drop(store);
         let _ = fs::remove_dir_all(&dir);
     }
 

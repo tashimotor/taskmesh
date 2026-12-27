@@ -44,8 +44,9 @@ Google Tasks fits inside Gmail and Google Calendar, while Apple Reminders powers
 
 TaskMesh keeps task data aligned across every list in a sync link:
 
-- **Task details and state**: Titles, notes, completion status, completed history, starred or flagged state, and deadlines for non-recurring tasks sync across linked lists.
-- **Schedules and recurrence**: Due dates, exact due times with timezones, and daily, weekly, monthly, or yearly recurrence rules sync across providers.
+- **Full sync by default**: New sync links synchronize timed tasks, all-day tasks, undated tasks, and completed history in every direction. Optional link filters (`only_scheduled` and `include_completed`) narrow scope only when enabled.
+- **Task details and state**: Titles, notes, completion status, and completed history sync bidirectionally across Google Tasks and Apple Reminders. Google-specific fields (starred state, deadlines for non-recurring tasks, and recurrence rules) sync across linked Google lists and remain untouched when tasks are edited in Apple Reminders.
+- **Schedules and alerts**: Due dates, exact due times with timezones, undated tasks, and snoozed alerts stay aligned across linked lists.
 - **Apple Reminders subtasks**: When you grant optional Full Disk Access, TaskMesh reads parent-child relationships from the local Reminders database in read-only mode. Without Full Disk Access, TaskMesh syncs lists in flat mode.
 - **Non-destructive removal**: Removing a Google account or sync link deletes local configuration and sync state while leaving your Google Tasks and Apple Reminders untouched.
 
@@ -97,7 +98,7 @@ Launch TaskMesh in a terminal:
 taskmesh
 ```
 
-When no `config.toml` exists yet, `taskmesh` opens the guided setup wizard (also available as `taskmesh setup`). The wizard checks binary signing, connects your Google Tasks and Apple Reminders accounts, builds your initial sync link, walks through optional Full Disk Access for subtasks, previews or runs an initial sync, and installs the background macOS LaunchAgent.
+When no `config.toml` exists yet, `taskmesh` opens the guided setup wizard (also available as `taskmesh setup`). The wizard checks binary signing, connects your Google Tasks and Apple Reminders accounts, builds your initial sync link (syncing timed, all-day, undated, and completed tasks by default), walks through optional Full Disk Access for subtasks, previews or runs an initial sync, and installs the background macOS LaunchAgent. You can adjust optional link filters anytime under `Edit or remove sync link`.
 
 <div align="center">
   <img src="assets/setup.png" alt="TaskMesh interactive setup wizard configuring accounts, a sync link, and the initial sync" width="840">
@@ -152,7 +153,7 @@ taskmesh init --non-interactive --empty
 
 - **Personal and work Google accounts**: Add named accounts (`personal`, `work`) and bind each account to its own Apple Reminders list. Additional accounts reuse the shared `default` OAuth client credentials automatically, or you can store isolated credentials per account with `--per-account-secret`.
 - **Same-provider and multi-list sync**: Pair two Google accounts (for example `google:personal [Shared]` and `google:work [Shared]`), pair two Apple Reminders lists, or attach extra lists to an existing sync link.
-- **Scheduled tasks only**: Pass `--only-scheduled` when creating a sync link (or set `only_scheduled = true`) to sync only tasks with a due date or scheduled time, leaving undated backlog items inside Google Tasks. Pass `--no-completed` to exclude completed tasks.
+- **Optional filters**: Sync links include timed, all-day, undated, and completed tasks by default. Pass `--only-scheduled` when creating a link (or toggle `only_scheduled = true` in `Edit or remove sync link` or `config.toml`) to exclude undated tasks, and pass `--no-completed` (or set `include_completed = false`) to exclude completed tasks. Relaxing either filter triggers a full reconciliation on the next sync so previously excluded tasks backfill.
 
 ## macOS permissions
 
@@ -196,8 +197,8 @@ subtasks_sqlite = "auto" # "auto" | "off" | "required"
 
 [[groups]]
 id = "personal"
-only_scheduled = false
-include_completed = true
+only_scheduled = false # optional filter; default syncs undated tasks too
+include_completed = true # optional filter; default includes completed tasks
 endpoints = [
     { provider = "google", account = "personal", list = "~default" },
     { provider = "apple", list = "Personal" },
@@ -205,8 +206,8 @@ endpoints = [
 
 [[groups]]
 id = "work"
-only_scheduled = true
-include_completed = true
+only_scheduled = false # optional filter; default syncs undated tasks too
+include_completed = true # optional filter; default includes completed tasks
 endpoints = [
     { provider = "google", account = "work", list = "Work" },
     { provider = "apple", list = "Work" },
@@ -220,6 +221,8 @@ Common tuning options:
 - **`max_deletes_per_cycle` and `max_delete_ratio`**: Default limits of `20` tasks and `0.30` (30%) pause mass deletions until you preview with `taskmesh sync --dry-run` or override once with `taskmesh sync --allow-mass-delete`.
 - **`snooze_sync_mode`**: Choose `reschedule` (default) to push Apple Reminders snoozes back to Google Tasks, or `local_only` to keep snoozes local to Apple devices.
 - **`providers.apple.subtasks_sqlite`**: Choose `auto` (default, falls back to flat mode when Full Disk Access is unavailable), `off`, or `required`.
+- **`only_scheduled`**: Defaults to `false` so timed, all-day, and undated tasks sync. Set `true` on a group to sync only tasks with a due date or scheduled time.
+- **`include_completed`**: Defaults to `true` so completed tasks and history sync. Set `false` on a group to skip unlinked completed tasks.
 - **`security.token_store`**: Choose `keychain` (default on macOS) or `file` (writes `0600` files under `~/Library/Application Support/taskmesh/secrets`).
 
 ## Privacy and security

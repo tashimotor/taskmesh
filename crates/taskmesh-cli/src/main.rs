@@ -234,7 +234,7 @@ enum LinkCommand {
     /// List configured sync groups and their endpoints.
     List,
 
-    /// Add a sync group linking two or more endpoints.
+    /// Add a sync group linking two or more endpoints (syncs scheduled, undated, and completed tasks by default).
     Add {
         /// Explicit sync group ID (generated automatically from endpoints if omitted).
         #[arg(long, value_name = "ID")]
@@ -244,11 +244,11 @@ enum LinkCommand {
         #[arg(long = "endpoint", value_name = "SPEC", required = true)]
         endpoints: Vec<String>,
 
-        /// Sync only tasks with a due date or scheduled time.
+        /// Restrict sync to tasks with a due date or scheduled time (default syncs undated tasks too).
         #[arg(long)]
         only_scheduled: bool,
 
-        /// Exclude completed tasks from synchronization.
+        /// Exclude completed tasks from synchronization (default includes completed tasks).
         #[arg(long)]
         no_completed: bool,
     },
