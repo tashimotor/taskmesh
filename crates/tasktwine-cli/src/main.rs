@@ -1,9 +1,6 @@
 //! Command-line interface for TaskTwine.
 
-mod daemon;
-mod dashboard;
 mod interactive;
-mod manage;
 mod onboarding;
 
 use std::collections::BTreeSet;
@@ -11,33 +8,25 @@ use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::time::Duration;
 
-use chrono::{SecondsFormat, Utc};
+use chrono::SecondsFormat;
 use clap::{Parser, Subcommand};
-use directories::BaseDirs;
-use tasktwine_core::auth::{FileTokenStore, TokenStore};
-use tasktwine_core::config::{
-    AppConfig, DEFAULT_GOOGLE_ACCOUNT, GoogleAccountConfig, SyncGroupConfig, TokenStoreKind,
-    default_config_path, validate_account_name,
-};
+use tasktwine_core::config::{DEFAULT_GOOGLE_ACCOUNT, validate_account_name};
 use tasktwine_core::error::{Result, TaskTwineError};
-use tasktwine_core::provider::{ProviderKind, TaskProvider};
+use tasktwine_core::model::TriggerKind;
+use tasktwine_core::provider::ProviderKind;
 use tasktwine_core::store::StateStore;
-use tasktwine_core::{SyncEngine, SyncOptions};
-use tasktwine_macos::launchd::{self, LaunchAgentConfig};
-use tasktwine_provider_apple::AppleRemindersProvider;
-use tasktwine_provider_google::{
-    DEFAULT_OAUTH_SCOPE, TokenManager, load_client_secret_file, resolve_client_credentials,
-};
+use tasktwine_service::doctor::{self, DoctorRuntimeContext};
+use tasktwine_service::manage::{self, AddSyncLinkRequest, OAUTH_LOGIN_TIMEOUT};
+use tasktwine_service::paths::AppPaths;
+use tasktwine_service::platform;
+use tasktwine_service::service::{self, APP_LOG_PREFIX};
+use tasktwine_service::sync::{self, SyncRequest};
+use tasktwine_service::{daemon, dashboard};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-
-const OAUTH_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
-const APP_LOG_PREFIX: &str = "tasktwine.log";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -304,40 +293,6 @@ pub(crate) enum ServiceCommand {
     },
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct AppPaths {
-    pub(crate) config_path: PathBuf,
-    pub(crate) data_dir: PathBuf,
-    pub(crate) state_db_path: PathBuf,
-    pub(crate) log_dir: PathBuf,
-}
-
-impl AppPaths {
-    fn resolve(cli_config: Option<&Path>) -> Result<Self> {
-        let base_dirs = BaseDirs::new().ok_or_else(|| {
-            TaskTwineError::Config("could not resolve user home directories".to_string())
-        })?;
-        let config_path = default_config_path(cli_config);
-        let data_dir = base_dirs.data_local_dir().join("tasktwine");
-        let state_db_path = data_dir.join("state.sqlite3");
-        let log_dir = if cfg!(target_os = "macos") {
-            base_dirs
-                .home_dir()
-                .join("Library")
-                .join("Logs")
-                .join("tasktwine")
-        } else {
-            data_dir.join("logs")
-        };
-        Ok(Self {
-            config_path,
-            data_dir,
-            state_db_path,
-            log_dir,
-        })
-    }
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -515,47 +470,6 @@ fn init_daemon_logging(log_dir: &Path) -> Result<WorkerGuard> {
     Ok(guard)
 }
 
-pub(crate) fn select_token_store(
-    kind: TokenStoreKind,
-    data_dir: &Path,
-) -> Result<Arc<dyn TokenStore>> {
-    match kind {
-        TokenStoreKind::Keychain => {
-            #[cfg(target_os = "macos")]
-            {
-                Ok(Arc::new(tasktwine_macos::KeychainTokenStore::new()))
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = data_dir;
-                Err(TaskTwineError::Config(
-                    "security.token_store = 'keychain' requires macOS; configure 'file' on this platform"
-                        .to_string(),
-                ))
-            }
-        }
-        TokenStoreKind::File => Ok(Arc::new(FileTokenStore::new(data_dir.join("secrets")))),
-    }
-}
-
-fn load_config(path: &Path) -> Result<AppConfig> {
-    if !path.exists() {
-        return Err(TaskTwineError::Config(format!(
-            "config file not found at '{}' (run 'tasktwine init' first)",
-            path.display()
-        )));
-    }
-    AppConfig::load_from_path(path)
-}
-
-fn resolve_secret_input_path(path: &Path) -> PathBuf {
-    if path.exists() {
-        return path.to_path_buf();
-    }
-    let home = BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
-    manage::sanitize_input_path(&path.to_string_lossy(), home.as_deref())
-}
-
 fn parse_google_only_provider(raw: &str, action: &str) -> Result<ProviderKind> {
     let kind: ProviderKind = raw.trim().parse()?;
     if kind == ProviderKind::Apple {
@@ -575,42 +489,27 @@ fn cmd_init(
     empty: bool,
 ) -> Result<()> {
     let _ = non_interactive;
-    validate_account_name(account)?;
-    fs::create_dir_all(&paths.data_dir)?;
-    fs::create_dir_all(&paths.log_dir)?;
+    let outcome = manage::init_workspace(paths, account, client_secret, force, empty)?;
 
-    if !paths.config_path.exists() || force {
-        let initial = if empty {
-            AppConfig::empty()
-        } else {
-            AppConfig::default()
-        };
-        initial.save_to_path(&paths.config_path)?;
+    if outcome.config_created {
         if empty {
-            println!("Wrote empty config: {}", paths.config_path.display());
+            println!("Wrote empty config: {}", outcome.config_path.display());
         } else {
-            println!("Wrote default config: {}", paths.config_path.display());
+            println!("Wrote default config: {}", outcome.config_path.display());
         }
     } else {
-        println!("Using existing config: {}", paths.config_path.display());
+        println!("Using existing config: {}", outcome.config_path.display());
     }
 
-    let config = AppConfig::load_from_path(&paths.config_path)?;
-
-    if let Some(secret_path) = client_secret {
-        let resolved_path = resolve_secret_input_path(secret_path);
-        let creds = load_client_secret_file(&resolved_path)?;
-        let token_store = select_token_store(config.security.token_store, &paths.data_dir)?;
-        token_store.save_client_credentials(account, &creds)?;
+    if let Some(client_id) = outcome.imported_client_id {
         println!(
-            "Imported OAuth client credentials for account '{account}' (client_id={})",
-            creds.client_id
+            "Imported OAuth client credentials for account '{account}' (client_id={client_id})"
         );
     }
 
     println!("Data directory: {}", paths.data_dir.display());
     println!("Log directory: {}", paths.log_dir.display());
-    println!("Token store: {:?}", config.security.token_store);
+    println!("Token store: {:?}", outcome.token_store_kind);
     if empty {
         println!(
             "Next step: tasktwine account add <label> --client-secret <path> (or tasktwine link add ...)"
@@ -622,7 +521,7 @@ fn cmd_init(
 }
 
 fn cmd_account_list(paths: &AppPaths) -> Result<()> {
-    let config = load_config(&paths.config_path)?;
+    let config = manage::load_config(&paths.config_path)?;
     let accounts = config.configured_google_accounts();
     if accounts.is_empty() {
         println!("No Google accounts configured.");
@@ -630,13 +529,13 @@ fn cmd_account_list(paths: &AppPaths) -> Result<()> {
     }
 
     let active: BTreeSet<String> = config.active_google_accounts(None)?.into_iter().collect();
-    let token_store = select_token_store(config.security.token_store, &paths.data_dir)?;
+    let token_store = manage::select_token_store(config.security.token_store, &paths.data_dir)?;
 
     for account in accounts {
         let has_profile = config.providers.google.accounts.contains_key(&account);
         let in_groups = active.contains(&account);
         let creds_status =
-            describe_client_credentials_status(&config, token_store.as_ref(), &account)?;
+            manage::describe_client_credentials_status(&config, token_store.as_ref(), &account)?;
         let token_status = if token_store.load_token(&account)?.is_some() {
             "present"
         } else {
@@ -661,35 +560,22 @@ async fn cmd_account_add(
     no_login: bool,
 ) -> Result<()> {
     parse_google_only_provider(provider, "add")?;
-    validate_account_name(label)?;
+    let outcome = manage::add_google_account(
+        paths,
+        label,
+        client_secret,
+        per_account_secret,
+        shared_client_secret,
+    )?;
 
-    let mut config = manage::load_or_init_empty(&paths.config_path)?;
-    config.add_google_account(label, GoogleAccountConfig::default())?;
-
-    let token_store = select_token_store(config.security.token_store, &paths.data_dir)?;
-    let imported = if let Some(secret_path) = client_secret {
-        let resolved_path = resolve_secret_input_path(secret_path);
-        Some(manage::import_google_client_secret(
-            token_store.as_ref(),
-            label,
-            &resolved_path,
-            per_account_secret,
-            shared_client_secret,
-        )?)
-    } else {
-        None
-    };
-
-    fs::create_dir_all(&paths.data_dir)?;
-    config.save_to_path(&paths.config_path)?;
     println!(
         "Added Google account '{label}' to {}",
-        paths.config_path.display()
+        outcome.config_path.display()
     );
-    if let Some((slot, creds)) = imported {
+    if let Some(imported) = outcome.imported_secret {
         println!(
-            "Imported OAuth client credentials into slot '{slot}' (client_id={})",
-            creds.client_id
+            "Imported OAuth client credentials into slot '{}' (client_id={})",
+            imported.slot, imported.client_id
         );
     }
 
@@ -708,17 +594,7 @@ fn cmd_account_remove(
     purge_secrets: bool,
 ) -> Result<()> {
     parse_google_only_provider(provider, "remove")?;
-    validate_account_name(label)?;
-
-    let mut config = load_config(&paths.config_path)?;
-    let token_store = select_token_store(config.security.token_store, &paths.data_dir)?;
-    let outcome = manage::remove_google_account_with_cleanup(
-        &mut config,
-        token_store.as_ref(),
-        label,
-        purge_secrets,
-    )?;
-    config.save_to_path(&paths.config_path)?;
+    let outcome = manage::remove_google_account(paths, label, purge_secrets)?;
 
     println!(
         "Removed Google account '{label}' from {} (remote Google Tasks data was not deleted)",
@@ -753,7 +629,7 @@ fn cmd_account_remove(
 }
 
 fn cmd_link_list(paths: &AppPaths) -> Result<()> {
-    let config = load_config(&paths.config_path)?;
+    let config = manage::load_config(&paths.config_path)?;
     if config.groups.is_empty() {
         println!("No sync groups configured.");
         return Ok(());
@@ -787,127 +663,67 @@ fn cmd_link_add(
     only_scheduled: bool,
     no_completed: bool,
 ) -> Result<()> {
-    let mut config = manage::load_or_init_empty(&paths.config_path)?;
     let mut endpoints = Vec::with_capacity(endpoint_specs.len());
     for spec in endpoint_specs {
-        let endpoint = manage::parse_endpoint_spec(spec)?;
-        if let Some(conflict) = manage::find_conflicting_group(&config, &endpoint, None) {
-            return Err(TaskTwineError::Config(format!(
-                "endpoint {} is already linked in group '{}'",
-                manage::format_endpoint_label(&endpoint),
-                conflict.id
-            )));
-        }
-        endpoints.push(endpoint);
+        endpoints.push(manage::parse_endpoint_spec(spec)?);
     }
 
-    if endpoints.len() < 2 {
-        return Err(TaskTwineError::Config(
-            "a sync group requires at least 2 --endpoint arguments".to_string(),
-        ));
-    }
+    let outcome = manage::add_sync_link(
+        paths,
+        AddSyncLinkRequest {
+            id,
+            endpoints,
+            only_scheduled,
+            include_completed: !no_completed,
+        },
+    )?;
 
-    let group_id = match id {
-        Some(explicit) => explicit.trim().to_string(),
-        None => {
-            let hint = format!("{}-{}", endpoints[0].list, endpoints[1].list);
-            config.suggest_group_id(&hint)
-        }
-    };
-
-    let group = SyncGroupConfig {
-        id: group_id,
-        only_scheduled,
-        include_completed: !no_completed,
-        endpoints,
-    };
-    let warning =
-        manage::is_same_kind_directional_delete_warning(&group, config.sync.delete_policy);
-    config.add_group(group.clone())?;
-    config.save_to_path(&paths.config_path)?;
-
-    let labels: Vec<String> = group
+    let labels: Vec<String> = outcome
+        .group
         .endpoints
         .iter()
         .map(manage::format_endpoint_label)
         .collect();
-    println!("Added sync group '{}' ({})", group.id, labels.join(" <-> "));
-    if let Some(warn) = warning {
+    println!(
+        "Added sync group '{}' ({})",
+        outcome.group.id,
+        labels.join(" <-> ")
+    );
+    if let Some(warn) = outcome.warning {
         eprintln!("warning: {warn}");
     }
     Ok(())
 }
 
 fn cmd_link_remove(paths: &AppPaths, id: &str) -> Result<()> {
-    let mut config = load_config(&paths.config_path)?;
-    let removed = config.remove_group(id)?;
-    config.save_to_path(&paths.config_path)?;
-
-    let removed_state = if paths.state_db_path.exists() {
-        StateStore::open(&paths.state_db_path)?.delete_group(&removed.id)?
-    } else {
-        false
-    };
-
+    let outcome = manage::remove_sync_link(paths, id)?;
     println!(
-        "Removed sync group '{}' from {} (local_state_deleted={removed_state}; remote tasks were not deleted)",
-        removed.id,
-        paths.config_path.display()
+        "Removed sync group '{}' from {} (local_state_deleted={}; remote tasks were not deleted)",
+        outcome.removed_group.id,
+        paths.config_path.display(),
+        outcome.local_state_deleted
     );
     Ok(())
 }
 
-fn describe_client_credentials_status(
-    config: &AppConfig,
-    token_store: &dyn TokenStore,
-    account: &str,
-) -> Result<String> {
-    let effective = config.providers.google.effective_account(account);
-    let direct_creds = token_store.load_client_credentials(account)?;
-    if direct_creds.is_some() {
-        Ok("present (stored)".to_string())
-    } else if resolve_client_credentials(account, token_store, &effective, |key| {
-        std::env::var(key).ok()
-    })
-    .is_ok()
-    {
-        Ok("present (fallback)".to_string())
-    } else {
-        Ok("missing".to_string())
-    }
-}
-
 pub(crate) async fn cmd_auth_login(paths: &AppPaths, account: &str) -> Result<()> {
-    validate_account_name(account)?;
-    let config = load_config(&paths.config_path)?;
-    let token_store = select_token_store(config.security.token_store, &paths.data_dir)?;
-    let effective = config.providers.google.effective_account(account);
-    let creds = resolve_client_credentials(account, token_store.as_ref(), &effective, |key| {
-        std::env::var(key).ok()
-    })?;
-    let manager = TokenManager::new(account, token_store, creds)?;
-
-    let token = manager
-        .authorize_interactive(
-            |auth_url| {
-                println!(
-                    "Open this URL in your browser to authorize Google Tasks for account '{account}':\n{auth_url}"
-                );
-                if let Err(err) = open::that(auth_url) {
-                    eprintln!("warning: could not launch browser automatically: {err}");
-                }
-                Ok(())
-            },
-            DEFAULT_OAUTH_SCOPE,
-            OAUTH_LOGIN_TIMEOUT,
-        )
+    let summary =
+        manage::authorize_google_account(paths, account, OAUTH_LOGIN_TIMEOUT, |auth_url| {
+            println!(
+                "Open this URL in your browser to authorize Google Tasks for account '{account}':\n{auth_url}"
+            );
+            if let Err(err) = open::that(auth_url) {
+                eprintln!("warning: could not launch browser automatically: {err}");
+            }
+            Ok(())
+        })
         .await?;
 
-    let expires = token
+    let expires = summary
         .expires_at
         .map(|ts| ts.to_rfc3339_opts(SecondsFormat::Secs, true))
         .unwrap_or_else(|| "unknown".to_string());
-    let has_refresh = if token.refresh_token.is_some() {
+    let has_refresh = if summary.has_refresh_token {
         "yes"
     } else {
         "no"
@@ -919,8 +735,8 @@ pub(crate) async fn cmd_auth_login(paths: &AppPaths, account: &str) -> Result<()
 }
 
 fn cmd_auth_status(paths: &AppPaths, account_filter: Option<&str>) -> Result<()> {
-    let config = load_config(&paths.config_path)?;
-    let token_store = select_token_store(config.security.token_store, &paths.data_dir)?;
+    let config = manage::load_config(&paths.config_path)?;
+    let token_store = manage::select_token_store(config.security.token_store, &paths.data_dir)?;
 
     let accounts = match account_filter {
         Some(account) => {
@@ -937,7 +753,7 @@ fn cmd_auth_status(paths: &AppPaths, account_filter: Option<&str>) -> Result<()>
 
     for account in accounts {
         let creds_status =
-            describe_client_credentials_status(&config, token_store.as_ref(), &account)?;
+            manage::describe_client_credentials_status(&config, token_store.as_ref(), &account)?;
 
         let token = token_store.load_token(&account)?;
         match token {
@@ -967,17 +783,13 @@ fn cmd_auth_status(paths: &AppPaths, account_filter: Option<&str>) -> Result<()>
 }
 
 fn cmd_auth_logout(paths: &AppPaths, account: &str) -> Result<()> {
-    validate_account_name(account)?;
-    let config = load_config(&paths.config_path)?;
-    let token_store = select_token_store(config.security.token_store, &paths.data_dir)?;
-    token_store.delete_token(account)?;
+    manage::logout_google_account(paths, account)?;
     println!("Removed stored OAuth token for Google account '{account}'");
     Ok(())
 }
 
 async fn cmd_lists(paths: &AppPaths, account_filter: Option<&str>) -> Result<()> {
-    let config = load_config(&paths.config_path)?;
-    let token_store = select_token_store(config.security.token_store, &paths.data_dir)?;
+    let config = manage::load_config(&paths.config_path)?;
 
     let accounts = match account_filter {
         Some(account) => {
@@ -991,14 +803,8 @@ async fn cmd_lists(paths: &AppPaths, account_filter: Option<&str>) -> Result<()>
 
     for account in accounts {
         println!("Google ({account}):");
-        match daemon::build_google_provider(&config, &account, Arc::clone(&token_store)) {
-            Ok(provider) => match provider.list_containers().await {
-                Ok(lists) => print_container_list(&lists),
-                Err(err) => {
-                    eprintln!("  error: {err}");
-                    had_error = true;
-                }
-            },
+        match manage::list_google_containers(paths, &account).await {
+            Ok(lists) => print_container_list(&lists),
             Err(err) => {
                 eprintln!("  error: {err}");
                 had_error = true;
@@ -1010,11 +816,7 @@ async fn cmd_lists(paths: &AppPaths, account_filter: Option<&str>) -> Result<()>
     if !config.uses_provider(ProviderKind::Apple) && !config.groups.is_empty() {
         println!("  (skipped: no configured sync group uses Apple Reminders)");
     } else {
-        let apple = AppleRemindersProvider::new(
-            config.providers.apple.subtasks_sqlite,
-            config.sync.snooze_sync_mode,
-        );
-        match apple.list_containers().await {
+        match manage::list_apple_containers(paths).await {
             Ok(lists) => print_container_list(&lists),
             Err(err) => {
                 eprintln!("  error: {err}");
@@ -1042,14 +844,6 @@ pub(crate) fn print_container_list(lists: &[tasktwine_core::model::RemoteList]) 
     }
 }
 
-fn open_state_store_for_sync(path: &Path, dry_run: bool) -> Result<StateStore> {
-    if dry_run && !path.exists() {
-        StateStore::open_in_memory()
-    } else {
-        StateStore::open(path)
-    }
-}
-
 pub(crate) async fn cmd_sync(
     paths: &AppPaths,
     full: bool,
@@ -1057,22 +851,18 @@ pub(crate) async fn cmd_sync(
     allow_mass_delete: bool,
     group_filter: Option<String>,
 ) -> Result<()> {
-    let config = load_config(&paths.config_path)?;
-    let accounts = config.active_google_accounts(group_filter.as_deref())?;
-    let token_store = select_token_store(config.security.token_store, &paths.data_dir)?;
-    let store = open_state_store_for_sync(&paths.state_db_path, dry_run)?;
-    let bundle = daemon::build_providers_for_accounts(&config, &accounts, token_store)?;
-
-    let engine = SyncEngine::new(config, store, bundle.providers);
-    let report = engine
-        .sync(SyncOptions {
-            force_full: full,
+    let report = sync::run_sync(
+        paths,
+        SyncRequest {
+            full,
             dry_run,
             allow_mass_delete,
-            trigger: tasktwine_core::model::TriggerKind::Manual,
             group_filter,
-        })
-        .await?;
+            trigger: TriggerKind::Manual,
+        },
+        None,
+    )
+    .await?;
 
     let header = if report.dry_run {
         "Dry run complete:"
@@ -1105,27 +895,10 @@ pub(crate) async fn cmd_sync(
 
 async fn cmd_daemon(paths: &AppPaths) -> Result<()> {
     let _log_guard = init_daemon_logging(&paths.log_dir)?;
-    let config = load_config(&paths.config_path)?;
-    let token_store = select_token_store(config.security.token_store, &paths.data_dir)?;
+    let config = manage::load_config(&paths.config_path)?;
+    let token_store = manage::select_token_store(config.security.token_store, &paths.data_dir)?;
     let store = StateStore::open(&paths.state_db_path)?;
-    daemon::run(config, store, token_store).await
-}
-
-fn make_absolute_path(path: &Path) -> Result<PathBuf> {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    Ok(fs::canonicalize(&joined).unwrap_or(joined))
-}
-
-pub(crate) fn build_launch_agent_config(
-    explicit_config: Option<&Path>,
-) -> Result<LaunchAgentConfig> {
-    let program_path = std::env::current_exe()?;
-    let config_path = explicit_config.map(make_absolute_path).transpose()?;
-    LaunchAgentConfig::default_for_user(program_path, config_path)
+    daemon::run(config, store, token_store, paths.sync_lock_path.clone()).await
 }
 
 pub(crate) fn cmd_service(
@@ -1133,38 +906,36 @@ pub(crate) fn cmd_service(
     explicit_config: Option<&Path>,
     command: ServiceCommand,
 ) -> Result<()> {
+    let manager = platform::capabilities().service_manager_name;
     match command {
         ServiceCommand::Install => {
-            let cfg = build_launch_agent_config(explicit_config)?;
-            launchd::install(&cfg)?;
-            println!(
-                "Installed LaunchAgent '{}' at {}",
-                cfg.label,
-                cfg.plist_path.display()
-            );
+            let exe = std::env::current_exe()?;
+            let plist_path = service::service_install(explicit_config, Some(&exe))?;
+            println!("Installed {manager} at {}", plist_path.display());
             Ok(())
         }
         ServiceCommand::Uninstall => {
-            let cfg = build_launch_agent_config(explicit_config)?;
-            launchd::uninstall(&cfg)?;
-            println!("Uninstalled LaunchAgent '{}'", cfg.label);
+            service::service_uninstall(explicit_config)?;
+            println!("Uninstalled {manager}");
             Ok(())
         }
         ServiceCommand::Start => {
-            let cfg = build_launch_agent_config(explicit_config)?;
-            launchd::start(&cfg)?;
-            println!("Started LaunchAgent '{}'", cfg.label);
+            service::service_start(explicit_config)?;
+            println!("Started {manager}");
             Ok(())
         }
         ServiceCommand::Stop => {
-            let cfg = build_launch_agent_config(explicit_config)?;
-            launchd::stop(&cfg)?;
-            println!("Stopped LaunchAgent '{}'", cfg.label);
+            service::service_stop(explicit_config)?;
+            println!("Stopped {manager}");
             Ok(())
         }
         ServiceCommand::Status => {
-            let cfg = build_launch_agent_config(explicit_config)?;
-            let status = launchd::status(&cfg)?;
+            let status = service::service_status(explicit_config)?;
+            if !status.available {
+                return Err(TaskTwineError::Config(
+                    "background service management is not supported on this platform".to_string(),
+                ));
+            }
             println!("Label: {}", status.label);
             println!("Installed: {}", status.installed);
             println!("Loaded: {}", status.loaded);
@@ -1178,31 +949,18 @@ pub(crate) fn cmd_service(
 }
 
 fn cmd_service_logs(log_dir: &Path, lines: usize) -> Result<()> {
-    let mut targets = Vec::new();
-    if let Some(daily) = latest_daily_log_file(log_dir) {
-        targets.push(daily);
-    }
-    let stderr_log = log_dir.join("launchd.err.log");
-    if stderr_log.exists() && fs::metadata(&stderr_log).is_ok_and(|m| m.len() > 0) {
-        targets.push(stderr_log);
-    }
-    let stdout_log = log_dir.join("launchd.out.log");
-    if stdout_log.exists() && fs::metadata(&stdout_log).is_ok_and(|m| m.len() > 0) {
-        targets.push(stdout_log);
-    }
-
-    if targets.is_empty() {
+    let snapshots = service::read_service_logs(log_dir, lines)?;
+    if snapshots.is_empty() {
         println!("No log files found in {}", log_dir.display());
         return Ok(());
     }
 
-    for (idx, path) in targets.iter().enumerate() {
+    for (idx, snapshot) in snapshots.iter().enumerate() {
         if idx > 0 {
             println!();
         }
-        println!("==> {} <==", path.display());
-        let content = fs::read_to_string(path)?;
-        for line in tail_lines(&content, lines) {
+        println!("==> {} <==", snapshot.path.display());
+        for line in &snapshot.lines {
             println!("{line}");
         }
     }
@@ -1268,337 +1026,27 @@ pub(crate) fn cmd_status(paths: &AppPaths, explicit_config: Option<&Path>) -> Re
 }
 
 pub(crate) async fn cmd_doctor(paths: &AppPaths) -> Result<()> {
-    let mut failures = 0usize;
+    let report = doctor::run_doctor(paths, DoctorRuntimeContext::Cli).await;
+    print!("{}", doctor::format_doctor_report(&report));
 
-    let config = match load_config(&paths.config_path) {
-        Ok(cfg) => {
-            println!("[OK] Config valid: {}", paths.config_path.display());
-            cfg
-        }
-        Err(err) => {
-            println!("[FAIL] Config invalid: {err}");
-            return Err(TaskTwineError::Internal(
-                "doctor found 1 failure".to_string(),
-            ));
-        }
-    };
-
-    if paths.state_db_path.exists() {
-        match StateStore::open(&paths.state_db_path).and_then(|store| store.schema_version()) {
-            Ok(version) => {
-                println!(
-                    "[OK] State DB readable (schema v{version}): {}",
-                    paths.state_db_path.display()
-                );
-            }
-            Err(err) => {
-                println!("[FAIL] State DB check failed: {err}");
-                failures += 1;
-            }
-        }
-    } else {
-        println!(
-            "[WARN] State DB not created yet: {}",
-            paths.state_db_path.display()
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        check_macos_binary(&mut failures);
-    }
-
-    let token_store = match select_token_store(config.security.token_store, &paths.data_dir) {
-        Ok(store) => {
-            match config.security.token_store {
-                TokenStoreKind::File => {
-                    let secrets_dir = paths.data_dir.join("secrets");
-                    if secrets_dir.exists() {
-                        match fs::read_dir(&secrets_dir) {
-                            Ok(_) => println!(
-                                "[OK] File token store readable: {}",
-                                secrets_dir.display()
-                            ),
-                            Err(err) => {
-                                println!("[FAIL] File token store unreadable: {err}");
-                                failures += 1;
-                            }
-                        }
-                    } else {
-                        println!(
-                            "[WARN] File token store directory not created yet: {}",
-                            secrets_dir.display()
-                        );
-                    }
-                }
-                TokenStoreKind::Keychain => {
-                    println!(
-                        "[OK] Token store backend selected: macOS Keychain ({}) (checked per account below)",
-                        tasktwine_macos::KEYCHAIN_SERVICE
-                    );
-                }
-            }
-            store
-        }
-        Err(err) => {
-            println!("[FAIL] Token store unavailable: {err}");
-            failures += 1;
-            return Err(TaskTwineError::Internal(format!(
-                "doctor found {failures} failure(s)"
-            )));
-        }
-    };
-
-    for group in &config.groups {
-        if let Some(warning) =
-            manage::is_same_kind_directional_delete_warning(group, config.sync.delete_policy)
-        {
-            println!("[WARN] {warning}");
-        }
-    }
-
-    let configured_accounts = config.configured_google_accounts();
-    let active_accounts: BTreeSet<String> =
-        config.active_google_accounts(None)?.into_iter().collect();
-    if configured_accounts.is_empty() {
-        println!("[WARN] No Google accounts configured");
-    }
-
-    for account in configured_accounts {
-        let is_active = active_accounts.contains(&account);
-        let missing_tag = if is_active { "[FAIL]" } else { "[WARN]" };
-        let inactive_note = if is_active {
-            ""
+    if report.failure_count > 0 {
+        let noun = if report.failure_count == 1 {
+            "failure"
         } else {
-            " (not referenced by any group)"
+            "failures"
         };
-        let effective = config.providers.google.effective_account(&account);
-        let creds_ok =
-            match resolve_client_credentials(&account, token_store.as_ref(), &effective, |key| {
-                std::env::var(key).ok()
-            }) {
-                Ok(creds) => {
-                    println!(
-                        "[OK] Google ({account}) client credentials available (client_id={})",
-                        creds.client_id
-                    );
-                    true
-                }
-                Err(err) => {
-                    println!(
-                        "{missing_tag} Google ({account}) client credentials{inactive_note}: {err}"
-                    );
-                    if is_active {
-                        failures += 1;
-                    }
-                    false
-                }
-            };
-
-        let token_ok = match token_store.load_token(&account) {
-            Ok(Some(token)) => {
-                let expired = token.expires_at.is_some_and(|exp| exp <= Utc::now());
-                let expires_text = token
-                    .expires_at
-                    .map(|ts| ts.to_rfc3339_opts(SecondsFormat::Secs, true))
-                    .unwrap_or_else(|| "unknown".to_string());
-                let has_refresh = token.refresh_token.is_some();
-                if expired && !has_refresh {
-                    println!(
-                        "[WARN] Google ({account}) token expired at {expires_text} with no refresh token"
-                    );
-                } else {
-                    let refresh_label = if has_refresh { "present" } else { "missing" };
-                    println!(
-                        "[OK] Google ({account}) token present (expires_at={expires_text}, refresh_token={refresh_label})"
-                    );
-                }
-                true
-            }
-            Ok(None) => {
-                println!(
-                    "{missing_tag} Google ({account}) token missing{inactive_note} (run 'tasktwine auth login --account {account}')"
-                );
-                if is_active {
-                    failures += 1;
-                }
-                false
-            }
-            Err(err) => {
-                println!("[FAIL] Google ({account}) token store read error: {err}");
-                failures += 1;
-                false
-            }
-        };
-
-        if creds_ok && token_ok {
-            match daemon::build_google_provider(&config, &account, Arc::clone(&token_store)) {
-                Ok(provider) => match provider.list_containers().await {
-                    Ok(lists) => {
-                        println!(
-                            "[OK] Google ({account}) MCP reachable ({} task lists)",
-                            lists.len()
-                        );
-                    }
-                    Err(err) => {
-                        println!("[FAIL] Google ({account}) MCP check failed: {err}");
-                        failures += 1;
-                    }
-                },
-                Err(err) => {
-                    println!("[FAIL] Google ({account}) provider setup failed: {err}");
-                    failures += 1;
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        use tasktwine_core::config::SubtasksSqliteMode;
-        use tasktwine_provider_apple::{SubtasksProbeStatus, probe_subtasks_status};
-
-        if !config.uses_provider(ProviderKind::Apple) {
-            println!("[OK] Apple Reminders not used by any configured group (skipped)");
-        } else {
-            let apple = AppleRemindersProvider::new(
-                config.providers.apple.subtasks_sqlite,
-                config.sync.snooze_sync_mode,
-            );
-            match apple.list_containers().await {
-                Ok(lists) => {
-                    println!("[OK] Apple Reminders accessible ({} lists)", lists.len());
-                }
-                Err(err) => {
-                    println!("[FAIL] Apple Reminders access failed: {err}");
-                    failures += 1;
-                }
-            }
-
-            match config.providers.apple.subtasks_sqlite {
-                SubtasksSqliteMode::Off => {
-                    println!("[OK] Apple subtasks SQLite disabled by config");
-                }
-                mode @ (SubtasksSqliteMode::Auto | SubtasksSqliteMode::Required) => {
-                    let is_required = mode == SubtasksSqliteMode::Required;
-                    match probe_subtasks_status(None) {
-                        SubtasksProbeStatus::Available { readable_dbs } => {
-                            println!(
-                                "[OK] Apple subtasks SQLite store readable ({readable_dbs} database(s))"
-                            );
-                        }
-                        SubtasksProbeStatus::PermissionDenied { path, detail } => {
-                            let level = if is_required { "[FAIL]" } else { "[WARN]" };
-                            println!(
-                                "{level} Apple subtasks SQLite permission denied for '{}': {detail}. macOS TCC checks Full Disk Access for your terminal app when running the CLI, and for the tasktwine binary when running under LaunchAgent.",
-                                path.display()
-                            );
-                            if is_required {
-                                failures += 1;
-                            }
-                        }
-                        SubtasksProbeStatus::Unavailable { detail } => {
-                            let level = if is_required { "[FAIL]" } else { "[WARN]" };
-                            let suffix = if is_required {
-                                " (mode=required)"
-                            } else {
-                                " (falling back to flat mode)"
-                            };
-                            println!(
-                                "{level} Apple subtasks SQLite store unavailable{suffix}: {detail}"
-                            );
-                            if is_required {
-                                failures += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if failures > 0 {
         return Err(TaskTwineError::Internal(format!(
-            "doctor found {failures} failure(s)"
+            "doctor found {} {noun}",
+            report.failure_count
         )));
     }
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn check_macos_binary(failures: &mut usize) {
-    use tasktwine_macos::permissions::{
-        BinarySigningStatus, has_embedded_info_plist, inspect_binary_signing,
-    };
-
-    let Ok(exe) = std::env::current_exe() else {
-        println!("[WARN] Could not determine current executable path");
-        return;
-    };
-
-    match inspect_binary_signing(&exe) {
-        BinarySigningStatus::Signed { summary } => {
-            println!("[OK] Binary is code-signed ({summary}): {}", exe.display());
-        }
-        BinarySigningStatus::AdHoc => {
-            println!("[WARN] Binary is ad-hoc signed: {}", exe.display());
-        }
-        BinarySigningStatus::Unsigned => {
-            println!("[WARN] Binary is not code-signed: {}", exe.display());
-        }
-        BinarySigningStatus::Unknown(detail) => {
-            println!("[WARN] Could not verify code signature ({detail})");
-        }
-    }
-
-    match has_embedded_info_plist(&exe) {
-        Ok(true) => {
-            println!("[OK] Embedded __TEXT,__info_plist section present");
-        }
-        Ok(false) => {
-            println!("[FAIL] Missing embedded __TEXT,__info_plist section");
-            *failures += 1;
-        }
-        Err(err) => {
-            println!("[WARN] Could not inspect embedded __TEXT,__info_plist: {err}");
-        }
-    }
-}
-
-fn latest_daily_log_file(log_dir: &Path) -> Option<PathBuf> {
-    let entries = fs::read_dir(log_dir).ok()?;
-    let mut matches: Vec<(String, PathBuf)> = entries
-        .filter_map(std::result::Result::ok)
-        .filter_map(|entry| {
-            let path = entry.path();
-            if !path.is_file() {
-                return None;
-            }
-            let name = entry.file_name().into_string().ok()?;
-            if name == APP_LOG_PREFIX || name.starts_with("tasktwine.log.") {
-                Some((name, path))
-            } else {
-                None
-            }
-        })
-        .collect();
-    matches.sort_by(|a, b| a.0.cmp(&b.0));
-    matches.pop().map(|(_, path)| path)
-}
-
-fn tail_lines(content: &str, max_lines: usize) -> Vec<&str> {
-    if max_lines == 0 {
-        return Vec::new();
-    }
-    let lines: Vec<&str> = content.lines().collect();
-    let start = lines.len().saturating_sub(max_lines);
-    lines[start..].to_vec()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tasktwine_core::config::{GroupEndpoint, SyncGroupConfig};
+    use tasktwine_core::config::{AppConfig, GroupEndpoint, SyncGroupConfig, TokenStoreKind};
 
     #[test]
     fn cli_parses_all_subcommands_and_flags() {
@@ -1845,40 +1293,6 @@ mod tests {
     }
 
     #[test]
-    fn tail_lines_returns_expected_slice() {
-        let sample = "line1\nline2\nline3\nline4\n";
-        assert_eq!(tail_lines(sample, 0), Vec::<&str>::new());
-        assert_eq!(tail_lines(sample, 2), vec!["line3", "line4"]);
-        assert_eq!(
-            tail_lines(sample, 10),
-            vec!["line1", "line2", "line3", "line4"]
-        );
-        assert_eq!(tail_lines("", 5), Vec::<&str>::new());
-    }
-
-    #[test]
-    fn latest_daily_log_file_selects_newest_matching_name() {
-        let dir = std::env::temp_dir().join(format!(
-            "tasktwine-cli-log-test-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("tasktwine.log.2026-12-20"), "old").unwrap();
-        fs::write(dir.join("tasktwine.log.2026-12-25"), "new").unwrap();
-        fs::write(dir.join("other.log"), "ignore").unwrap();
-
-        let latest = latest_daily_log_file(&dir).unwrap();
-        assert_eq!(
-            latest.file_name().and_then(|s| s.to_str()),
-            Some("tasktwine.log.2026-12-25")
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn google_accounts_for_sync_filters_by_group() {
         let config = AppConfig {
             groups: vec![
@@ -1934,7 +1348,7 @@ mod tests {
     #[test]
     fn select_token_store_file_backend_succeeds() {
         let dir = std::env::temp_dir().join("tasktwine-cli-store-test");
-        let store = select_token_store(TokenStoreKind::File, &dir).unwrap();
+        let store = manage::select_token_store(TokenStoreKind::File, &dir).unwrap();
         assert!(
             store
                 .load_token("missing-account-for-test")
@@ -1943,8 +1357,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dry_run_does_not_create_missing_state_db() {
+    #[tokio::test]
+    async fn dry_run_does_not_create_missing_state_db() {
         let dir = std::env::temp_dir().join(format!(
             "tasktwine-cli-dryrun-test-{}",
             std::time::SystemTime::now()
@@ -1952,11 +1366,23 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let db_path = dir.join("nested").join("state.sqlite3");
-        let store = open_state_store_for_sync(&db_path, true).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 2);
-        assert!(!db_path.exists());
-        assert!(!dir.exists());
+        let paths = AppPaths {
+            config_path: dir.join("config.toml"),
+            data_dir: dir.join("data"),
+            state_db_path: dir.join("data").join("state.sqlite3"),
+            sync_lock_path: dir.join("data").join("sync.lock"),
+            log_dir: dir.join("logs"),
+        };
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = AppConfig::empty();
+        cfg.security.token_store = TokenStoreKind::File;
+        cfg.save_to_path(&paths.config_path).unwrap();
+
+        cmd_sync(&paths, false, true, false, None).await.unwrap();
+        assert!(!paths.state_db_path.exists());
+        assert!(!paths.data_dir.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1982,6 +1408,7 @@ mod tests {
             config_path: dir.join("config.toml"),
             data_dir: dir.join("data"),
             state_db_path: dir.join("data").join("state.sqlite3"),
+            sync_lock_path: dir.join("data").join("sync.lock"),
             log_dir: dir.join("logs"),
         };
 

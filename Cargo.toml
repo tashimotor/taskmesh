@@ -5,7 +5,9 @@ members = [
     "crates/tasktwine-macos",
     "crates/tasktwine-provider-google",
     "crates/tasktwine-provider-apple",
+    "crates/tasktwine-service",
     "crates/tasktwine-cli",
+    "crates/tasktwine-gui",
 ]
 
 [workspace.package]
@@ -18,6 +20,7 @@ tasktwine-core = { path = "crates/tasktwine-core" }
 tasktwine-macos = { path = "crates/tasktwine-macos" }
 tasktwine-provider-google = { path = "crates/tasktwine-provider-google" }
 tasktwine-provider-apple = { path = "crates/tasktwine-provider-apple" }
+tasktwine-service = { path = "crates/tasktwine-service" }
 
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.13", features = ["json", "form", "query"] }
@@ -48,3 +51,5 @@ rand = "0.9"
 url = "2"
 open = "5"
 inquire = "0.9"
+gpui-kit = { version = "1.1", default-features = false, features = ["gpui-pre", "component", "assets"] }
+async-channel = "2"

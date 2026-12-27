@@ -1,24 +1,27 @@
-//! Reactive background daemon loop coordinating periodic polls, EventKit changes, and wake retries.
+//! Reactive background daemon loop coordinating periodic polls, platform events, and wake retries.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tasktwine_core::SyncEngine;
+use tasktwine_core::SyncOptions;
 use tasktwine_core::auth::TokenStore;
 use tasktwine_core::config::AppConfig;
 use tasktwine_core::error::{Result, TaskTwineError};
 use tasktwine_core::model::{SyncReport, TriggerKind};
 use tasktwine_core::provider::TaskProvider;
 use tasktwine_core::store::StateStore;
-use tasktwine_core::{SyncEngine, SyncOptions};
-use tasktwine_macos::{DaemonTrigger, MacEventWatcher};
-use tasktwine_provider_apple::AppleRemindersProvider;
 use tasktwine_provider_google::{
     GoogleTasksMcpProvider, McpClientBuilder, TokenManager, resolve_client_credentials,
 };
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use tracing::{debug, error, info, warn};
+
+use crate::lock::{SyncLock, is_sync_busy_error};
+use crate::platform::{self, LocalProviderHandle, PlatformDaemonEvent};
 
 /// Maximum number of attempts when retrying a wake-triggered sync after transient errors.
 pub const WAKE_MAX_ATTEMPTS: usize = 5;
@@ -29,14 +32,13 @@ const RATE_LIMIT_MAX_SECS: u64 = 1800;
 const MIN_ECHO_WINDOW_MS: u64 = 2000;
 const ECHO_WINDOW_SLACK_MS: u64 = 500;
 
-/// Provider map paired with the shared Apple Reminders instance for echo-window checks.
+/// Provider map paired with the optional platform-local provider handle for echo-window checks.
 pub struct ProviderBundle {
     pub providers: HashMap<String, Arc<dyn TaskProvider>>,
-    pub apple: Arc<AppleRemindersProvider>,
+    pub local: Option<LocalProviderHandle>,
 }
 
-/// Constructs one `GoogleTasksMcpProvider` per account in `accounts` and one shared
-/// `AppleRemindersProvider`.
+/// Constructs one `GoogleTasksMcpProvider` per account in `accounts` and the platform-local provider when supported.
 pub fn build_providers_for_accounts(
     config: &AppConfig,
     accounts: &[String],
@@ -49,16 +51,15 @@ pub fn build_providers_for_accounts(
         providers.insert(google.id().to_string(), google as Arc<dyn TaskProvider>);
     }
 
-    let apple = Arc::new(AppleRemindersProvider::new(
+    let local = platform::build_local_provider(
         config.providers.apple.subtasks_sqlite,
         config.sync.snooze_sync_mode,
-    ));
-    providers.insert(
-        apple.id().to_string(),
-        Arc::clone(&apple) as Arc<dyn TaskProvider>,
     );
+    if let Some(ref handle) = local {
+        providers.insert(handle.id().to_string(), handle.as_task_provider());
+    }
 
-    Ok(ProviderBundle { providers, apple })
+    Ok(ProviderBundle { providers, local })
 }
 
 /// Builds a single `GoogleTasksMcpProvider` using effective account config and shared token storage.
@@ -76,7 +77,7 @@ pub fn build_google_provider(
     Ok(Arc::new(GoogleTasksMcpProvider::new(account, client)?))
 }
 
-/// Returns the EventKit echo-suppression window for a given debounce interval.
+/// Returns the local-change echo-suppression window for a given debounce interval.
 pub fn echo_window_duration(debounce_ms: u64) -> Duration {
     Duration::from_millis(
         debounce_ms
@@ -129,10 +130,14 @@ pub fn is_retryable_sync_error(err: &TaskTwineError) -> bool {
 }
 
 /// Runs the reactive background synchronization daemon until `SIGINT` or `SIGTERM`.
+///
+/// Before each sync cycle the daemon attempts to acquire `sync_lock_path`; ticks that collide
+/// with an active manual sync are logged and skipped without error or retry backoff.
 pub async fn run(
     config: AppConfig,
     store: StateStore,
     token_store: Arc<dyn TokenStore>,
+    sync_lock_path: PathBuf,
 ) -> Result<()> {
     let accounts = config.active_google_accounts(None)?;
     let poll_duration = Duration::from_secs(config.sync.poll_interval_secs.max(1));
@@ -141,17 +146,20 @@ pub async fn run(
     let echo_window = echo_window_duration(config.sync.debounce_ms);
 
     let bundle = build_providers_for_accounts(&config, &accounts, token_store)?;
-    let apple = bundle.apple;
+    let local = bundle.local;
     let engine = SyncEngine::new(config, store, bundle.providers);
 
-    let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel::<DaemonTrigger>();
-    let mut watcher = match MacEventWatcher::start(trigger_tx) {
+    let (trigger_tx, mut trigger_rx) = mpsc::unbounded_channel::<PlatformDaemonEvent>();
+    let mut watcher = match platform::start_event_watcher(trigger_tx) {
         Ok(watcher) => {
-            info!("macOS notification watcher started");
+            info!("platform notification watcher started");
             Some(watcher)
         }
         Err(err) => {
-            warn!(error = %err, "macOS notification watcher unavailable; continuing with polling only");
+            warn!(
+                error = %err,
+                "platform notification watcher unavailable; continuing with polling only"
+            );
             None
         }
     };
@@ -167,7 +175,7 @@ pub async fn run(
         timer
     });
 
-    let mut apple_debounce_deadline: Option<Instant> = None;
+    let mut local_debounce_deadline: Option<Instant> = None;
     let mut consecutive_rate_limits: u32 = 0;
     let mut rate_limit_until: Option<Instant> = None;
 
@@ -180,6 +188,7 @@ pub async fn run(
         full_sync_interval_hours = full_sync_hours,
         debounce_ms = debounce_duration.as_millis() as u64,
         echo_window_ms = echo_window.as_millis() as u64,
+        sync_lock = %sync_lock_path.display(),
         "TaskTwine daemon started"
     );
 
@@ -190,40 +199,60 @@ pub async fn run(
                 break;
             }
             _ = poll_timer.tick() => {
-                let res = run_sync_once(&engine, TriggerKind::Poll, false).await;
-                record_sync_rate_limit(
-                    res,
-                    poll_duration,
-                    &mut consecutive_rate_limits,
-                    &mut rate_limit_until,
-                    &mut poll_timer,
-                );
+                if let CycleOutcome::Synced(res) =
+                    run_sync_once_locked(&engine, &sync_lock_path, TriggerKind::Poll, false).await
+                {
+                    record_sync_rate_limit(
+                        res,
+                        poll_duration,
+                        &mut consecutive_rate_limits,
+                        &mut rate_limit_until,
+                        &mut poll_timer,
+                    );
+                }
             }
             () = wait_optional_interval(&mut full_timer) => {
                 if rate_limit_until.is_some_and(|until| Instant::now() < until) {
                     debug!("skipping full reconcile while Google Tasks MCP rate-limit backoff is active");
                     continue;
                 }
-                let res = run_sync_once(&engine, TriggerKind::FullReconcile, true).await;
-                record_sync_rate_limit(
-                    res,
-                    poll_duration,
-                    &mut consecutive_rate_limits,
-                    &mut rate_limit_until,
-                    &mut poll_timer,
-                );
+                if let CycleOutcome::Synced(res) = run_sync_once_locked(
+                    &engine,
+                    &sync_lock_path,
+                    TriggerKind::FullReconcile,
+                    true,
+                )
+                .await
+                {
+                    record_sync_rate_limit(
+                        res,
+                        poll_duration,
+                        &mut consecutive_rate_limits,
+                        &mut rate_limit_until,
+                        &mut poll_timer,
+                    );
+                }
             }
-            () = wait_optional_deadline(apple_debounce_deadline) => {
-                apple_debounce_deadline = None;
-                if apple.is_within_echo_window(echo_window) {
+            () = wait_optional_deadline(local_debounce_deadline) => {
+                local_debounce_deadline = None;
+                if local
+                    .as_ref()
+                    .is_some_and(|handle| handle.is_within_echo_window(echo_window))
+                {
                     debug!(
                         echo_window_ms = echo_window.as_millis() as u64,
-                        "suppressing AppleChanged trigger inside write echo window"
+                        "suppressing LocalStoreChanged trigger inside write echo window"
                     );
                 } else if rate_limit_until.is_some_and(|until| Instant::now() < until) {
-                    debug!("skipping AppleChanged sync while Google Tasks MCP rate-limit backoff is active");
-                } else {
-                    let res = run_sync_once(&engine, TriggerKind::AppleChanged, false).await;
+                    debug!("skipping LocalStoreChanged sync while Google Tasks MCP rate-limit backoff is active");
+                } else if let CycleOutcome::Synced(res) = run_sync_once_locked(
+                    &engine,
+                    &sync_lock_path,
+                    TriggerKind::AppleChanged,
+                    false,
+                )
+                .await
+                {
                     record_sync_rate_limit(
                         res,
                         poll_duration,
@@ -235,20 +264,21 @@ pub async fn run(
             }
             maybe_trigger = trigger_rx.recv(), if triggers_open => {
                 match maybe_trigger {
-                    Some(DaemonTrigger::AppleChanged) => {
-                        apple_debounce_deadline = Some(Instant::now() + debounce_duration);
+                    Some(PlatformDaemonEvent::LocalStoreChanged) => {
+                        local_debounce_deadline = Some(Instant::now() + debounce_duration);
                         debug!(
                             debounce_ms = debounce_duration.as_millis() as u64,
-                            "scheduled debounced sync for AppleChanged"
+                            "scheduled debounced sync for LocalStoreChanged"
                         );
                     }
-                    Some(DaemonTrigger::SystemWake) => {
+                    Some(PlatformDaemonEvent::SystemWake) => {
                         info!("system wake detected; running incremental sync with retry backoff");
-                        match run_wake_sync(&engine, &mut shutdown).await {
+                        match run_wake_sync(&engine, &sync_lock_path, &mut shutdown).await {
                             WakeSyncOutcome::Shutdown => {
                                 info!("shutdown signal received during wake retry backoff; stopping daemon");
                                 break;
                             }
+                            WakeSyncOutcome::SkippedBusy => {}
                             WakeSyncOutcome::Finished(res) => {
                                 record_sync_rate_limit(
                                     res,
@@ -262,7 +292,7 @@ pub async fn run(
                     }
                     None => {
                         triggers_open = false;
-                        warn!("macOS trigger channel closed; continuing with polling only");
+                        warn!("platform trigger channel closed; continuing with polling only");
                     }
                 }
             }
@@ -276,8 +306,16 @@ pub async fn run(
     Ok(())
 }
 
+#[derive(Debug)]
+enum CycleOutcome {
+    Synced(std::result::Result<(), TaskTwineError>),
+    SkippedBusy,
+}
+
+#[derive(Debug)]
 enum WakeSyncOutcome {
     Finished(std::result::Result<(), TaskTwineError>),
+    SkippedBusy,
     Shutdown,
 }
 
@@ -309,6 +347,38 @@ fn record_sync_rate_limit(
     }
 }
 
+async fn run_sync_once_locked(
+    engine: &SyncEngine,
+    sync_lock_path: &Path,
+    trigger: TriggerKind,
+    force_full: bool,
+) -> CycleOutcome {
+    let _lock = match SyncLock::try_acquire(sync_lock_path) {
+        Ok(lock) => lock,
+        Err(err) if is_sync_busy_error(&err) => {
+            info!(
+                trigger = %trigger,
+                force_full,
+                lock = %sync_lock_path.display(),
+                "skipping daemon sync cycle because sync lock is held"
+            );
+            return CycleOutcome::SkippedBusy;
+        }
+        Err(err) => {
+            error!(
+                trigger = %trigger,
+                force_full,
+                lock = %sync_lock_path.display(),
+                error = %err,
+                "failed to acquire sync lock for daemon cycle"
+            );
+            return CycleOutcome::Synced(Err(err));
+        }
+    };
+
+    CycleOutcome::Synced(run_sync_once(engine, trigger, force_full).await)
+}
+
 async fn run_sync_once(
     engine: &SyncEngine,
     trigger: TriggerKind,
@@ -336,9 +406,10 @@ async fn run_sync_once(
 
 /// Runs a wake-triggered sync with bounded exponential backoff.
 ///
-/// Stops retrying immediately on HTTP 429 so the caller can enter rate-limit cooldown.
+/// Stops immediately when `sync.lock` is busy or on HTTP 429 so the caller skips cleanly or enters cooldown.
 async fn run_wake_sync<F>(
     engine: &SyncEngine,
+    sync_lock_path: &Path,
     shutdown: &mut std::pin::Pin<&mut F>,
 ) -> WakeSyncOutcome
 where
@@ -346,12 +417,17 @@ where
 {
     let mut last_err = None;
     for attempt in 0..WAKE_MAX_ATTEMPTS {
-        match run_sync_once(engine, TriggerKind::SystemWake, false).await {
-            Ok(()) => return WakeSyncOutcome::Finished(Ok(())),
-            Err(err) if is_rate_limit_error(&err) => {
+        let outcome =
+            run_sync_once_locked(engine, sync_lock_path, TriggerKind::SystemWake, false).await;
+        match outcome {
+            CycleOutcome::SkippedBusy => return WakeSyncOutcome::SkippedBusy,
+            CycleOutcome::Synced(Ok(())) => return WakeSyncOutcome::Finished(Ok(())),
+            CycleOutcome::Synced(Err(err)) if is_rate_limit_error(&err) => {
                 return WakeSyncOutcome::Finished(Err(err));
             }
-            Err(err) if is_retryable_sync_error(&err) && attempt + 1 < WAKE_MAX_ATTEMPTS => {
+            CycleOutcome::Synced(Err(err))
+                if is_retryable_sync_error(&err) && attempt + 1 < WAKE_MAX_ATTEMPTS =>
+            {
                 let delay = retry_backoff_delay(attempt);
                 warn!(
                     attempt = attempt + 1,
@@ -365,7 +441,7 @@ where
                     () = tokio::time::sleep(delay) => {}
                 }
             }
-            Err(err) => return WakeSyncOutcome::Finished(Err(err)),
+            CycleOutcome::Synced(Err(err)) => return WakeSyncOutcome::Finished(Err(err)),
         }
     }
     match last_err {
@@ -435,7 +511,30 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use uuid::Uuid;
+
     use super::*;
+    use crate::lock::SyncLock;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("tasktwine-daemon-test-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn echo_window_covers_default_and_large_debounce() {
@@ -532,5 +631,38 @@ mod tests {
             rate_limit_backoff_delay(Duration::from_secs(10), 1),
             Duration::from_secs(60)
         );
+    }
+
+    #[tokio::test]
+    async fn daemon_cycle_skips_cleanly_when_sync_lock_is_held() {
+        let dir = TempDir::new();
+        let lock_path = dir.0.join("sync.lock");
+        let db_path = dir.0.join("state.sqlite3");
+
+        let config = AppConfig::empty();
+        let store = StateStore::open(&db_path).unwrap();
+        let engine = SyncEngine::new(config, store, HashMap::new());
+
+        let held_lock = SyncLock::try_acquire(&lock_path).unwrap();
+        let busy_outcome =
+            run_sync_once_locked(&engine, &lock_path, TriggerKind::Poll, false).await;
+        assert!(matches!(busy_outcome, CycleOutcome::SkippedBusy));
+
+        let never_shutdown = std::future::pending::<()>();
+        tokio::pin!(never_shutdown);
+        let wake_outcome = run_wake_sync(&engine, &lock_path, &mut never_shutdown).await;
+        assert!(matches!(wake_outcome, WakeSyncOutcome::SkippedBusy));
+
+        let verify_busy = StateStore::open_read_only(&db_path).unwrap();
+        assert!(verify_busy.list_recent_sync_runs(10).unwrap().is_empty());
+
+        drop(held_lock);
+
+        let free_outcome =
+            run_sync_once_locked(&engine, &lock_path, TriggerKind::Poll, false).await;
+        assert!(matches!(free_outcome, CycleOutcome::Synced(Ok(()))));
+
+        let verify_after = StateStore::open_read_only(&db_path).unwrap();
+        assert_eq!(verify_after.list_recent_sync_runs(10).unwrap().len(), 1);
     }
 }
