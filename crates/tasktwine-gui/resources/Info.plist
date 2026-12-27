@@ -9,7 +9,7 @@
     <key>CFBundleDisplayName</key>
     <string>TaskTwine</string>
     <key>CFBundleExecutable</key>
-    <string>TaskTwine</string>
+    <string>tasktwine-gui</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleIconFile</key>

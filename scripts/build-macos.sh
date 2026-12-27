@@ -3,14 +3,66 @@ set -euo pipefail
 
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
 
+usage() {
+  echo "usage: $0 [--install] [--cli-only | --gui-only] [--app-dir <DIR>]" >&2
+}
+
 INSTALL=0
-for arg in "$@"; do
-  case "${arg}" in
+MODE="default"
+APP_DIR=""
+APP_DIR_EXPLICIT=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     --install)
       INSTALL=1
+      shift
+      ;;
+    --cli-only)
+      if [[ "${MODE}" == "gui-only" ]]; then
+        echo "error: --cli-only and --gui-only are mutually exclusive" >&2
+        usage
+        exit 1
+      fi
+      MODE="cli-only"
+      shift
+      ;;
+    --gui-only)
+      if [[ "${MODE}" == "cli-only" ]]; then
+        echo "error: --cli-only and --gui-only are mutually exclusive" >&2
+        usage
+        exit 1
+      fi
+      MODE="gui-only"
+      shift
+      ;;
+    --app-dir)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "error: --app-dir requires a directory argument" >&2
+        usage
+        exit 1
+      fi
+      APP_DIR="$2"
+      APP_DIR_EXPLICIT=1
+      shift 2
+      ;;
+    --app-dir=*)
+      APP_DIR="${1#--app-dir=}"
+      if [[ -z "${APP_DIR}" ]]; then
+        echo "error: --app-dir requires a non-empty directory argument" >&2
+        usage
+        exit 1
+      fi
+      APP_DIR_EXPLICIT=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
       ;;
     *)
-      echo "usage: $0 [--install]" >&2
+      echo "error: unknown argument: $1" >&2
+      usage
       exit 1
       ;;
   esac
@@ -21,22 +73,108 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
 SIGN_ID="${TASKTWINE_SIGN_IDENTITY:--}"
-BIN_PATH="target/release/tasktwine"
+SIGN_IDENTIFIER="io.github.tashimotor.tasktwine"
+CLI_BIN="target/release/tasktwine"
+GUI_BIN="target/release/tasktwine-gui"
+GUI_INFO_PLIST="crates/tasktwine-gui/resources/Info.plist"
+GUI_ICON="crates/tasktwine-gui/resources/AppIcon.icns"
+APP_BUNDLE="target/release/TaskTwine.app"
 
-cargo build --release --bin tasktwine
+validate_embedded_plist() {
+  local bin_path="$1"
+  local plist_output
+  plist_output="$(otool -s __TEXT __info_plist "${bin_path}")"
+  if [[ "${plist_output}" != *"(__TEXT,__info_plist)"* ]]; then
+    echo "error: missing __TEXT,__info_plist section in ${bin_path}" >&2
+    exit 1
+  fi
+}
 
-PLIST_OUTPUT="$(otool -s __TEXT __info_plist "${BIN_PATH}")"
-if [[ "${PLIST_OUTPUT}" != *"(__TEXT,__info_plist)"* ]]; then
-  echo "error: missing __TEXT,__info_plist section in ${BIN_PATH}" >&2
+warn_if_adhoc() {
+  if [[ "${SIGN_ID}" == "-" ]]; then
+    echo "warning: signing ad-hoc (-); rebuilds change the signature and macOS Keychain keeps separate ACLs per binary unless TASKTWINE_SIGN_IDENTITY is set (or security.token_store = \"file\")" >&2
+  fi
+}
+
+resolve_app_dir() {
+  if [[ "${APP_DIR_EXPLICIT}" -eq 1 ]]; then
+    mkdir -p "${APP_DIR}"
+    (cd "${APP_DIR}" && pwd)
+  elif [[ -w "/Applications" ]]; then
+    echo "/Applications"
+  else
+    mkdir -p "${HOME}/Applications"
+    (cd "${HOME}/Applications" && pwd)
+  fi
+}
+
+if [[ "${MODE}" == "cli-only" ]]; then
+  warn_if_adhoc
+  cargo build --release -p tasktwine-cli
+  validate_embedded_plist "${CLI_BIN}"
+  codesign --force --sign "${SIGN_ID}" --identifier "${SIGN_IDENTIFIER}" "${CLI_BIN}"
+  codesign --verify --strict "${CLI_BIN}"
+  echo "Built ${CLI_BIN}"
+
+  if [[ "${INSTALL}" -eq 1 ]]; then
+    INSTALL_DIR="${HOME}/.local/bin"
+    mkdir -p "${INSTALL_DIR}"
+    rm -f "${INSTALL_DIR}/tasktwine"
+    install -m 0755 "${CLI_BIN}" "${INSTALL_DIR}/tasktwine"
+    echo "Installed ${INSTALL_DIR}/tasktwine"
+  fi
+  exit 0
+fi
+
+# Default and --gui-only modes build and sign the self-contained TaskTwine.app bundle.
+if [[ ! -f "${GUI_INFO_PLIST}" ]]; then
+  echo "error: missing bundle Info.plist at ${GUI_INFO_PLIST}" >&2
+  exit 1
+fi
+if [[ ! -f "${GUI_ICON}" ]]; then
+  echo "error: missing app icon at ${GUI_ICON}" >&2
+  exit 1
+fi
+plutil -lint "${GUI_INFO_PLIST}" >/dev/null
+warn_if_adhoc
+
+cargo build --release -p tasktwine-cli -p tasktwine-gui
+validate_embedded_plist "${CLI_BIN}"
+
+rm -rf "${APP_BUNDLE}"
+mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
+install -m 0644 "${GUI_INFO_PLIST}" "${APP_BUNDLE}/Contents/Info.plist"
+install -m 0644 "${GUI_ICON}" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
+install -m 0755 "${GUI_BIN}" "${APP_BUNDLE}/Contents/MacOS/tasktwine-gui"
+install -m 0755 "${CLI_BIN}" "${APP_BUNDLE}/Contents/MacOS/tasktwine"
+
+if [[ "${APP_BUNDLE}/Contents/MacOS/tasktwine-gui" -ef "${APP_BUNDLE}/Contents/MacOS/tasktwine" ]]; then
+  echo "error: bundle executables collide on the filesystem" >&2
   exit 1
 fi
 
-codesign --force --sign "${SIGN_ID}" --identifier io.github.tashimotor.tasktwine "${BIN_PATH}"
-codesign --verify --strict "${BIN_PATH}"
+# Sign the nested CLI/daemon binary first so the enclosing bundle seals its final signature.
+codesign --force --sign "${SIGN_ID}" --identifier "${SIGN_IDENTIFIER}" "${APP_BUNDLE}/Contents/MacOS/tasktwine"
+codesign --force --sign "${SIGN_ID}" --identifier "${SIGN_IDENTIFIER}" "${APP_BUNDLE}"
+codesign --verify --strict --deep "${APP_BUNDLE}"
+echo "Built ${APP_BUNDLE}"
 
 if [[ "${INSTALL}" -eq 1 ]]; then
-  INSTALL_DIR="${HOME}/.local/bin"
-  mkdir -p "${INSTALL_DIR}"
-  install -m 0755 "${BIN_PATH}" "${INSTALL_DIR}/tasktwine"
-  echo "Installed ${INSTALL_DIR}/tasktwine"
+  TARGET_APP_DIR="$(resolve_app_dir)"
+  TARGET_APP="${TARGET_APP_DIR}/TaskTwine.app"
+  STAGING_APP="${TARGET_APP_DIR}/.TaskTwine.app.tmp.$$"
+  rm -rf "${STAGING_APP}"
+  trap 'rm -rf "${STAGING_APP}"' EXIT
+  ditto "${APP_BUNDLE}" "${STAGING_APP}"
+  rm -rf "${TARGET_APP}"
+  mv "${STAGING_APP}" "${TARGET_APP}"
+  trap - EXIT
+  echo "Installed ${TARGET_APP}"
+
+  if [[ "${MODE}" == "default" ]]; then
+    CLI_INSTALL_DIR="${HOME}/.local/bin"
+    mkdir -p "${CLI_INSTALL_DIR}"
+    ln -sfn "${TARGET_APP}/Contents/MacOS/tasktwine" "${CLI_INSTALL_DIR}/tasktwine"
+    echo "Installed ${CLI_INSTALL_DIR}/tasktwine -> ${TARGET_APP}/Contents/MacOS/tasktwine"
+  fi
 fi

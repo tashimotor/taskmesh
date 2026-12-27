@@ -77,12 +77,18 @@ cd tasktwine
 ./scripts/build-macos.sh --install
 ```
 
-The script compiles the release binary, embeds the Reminders `Info.plist`, signs the executable, and installs it at `~/.local/bin/tasktwine`. Add `~/.local/bin` to your `PATH` if your shell does not find `tasktwine`.
+The default build compiles both `tasktwine` and `tasktwine-gui` (with `runtime_shaders`, requiring only Command Line Tools), validates the embedded Reminders `Info.plist` section on `tasktwine`, packages a self-contained `target/release/TaskTwine.app` bundle containing both `Contents/MacOS/tasktwine-gui` and `Contents/MacOS/tasktwine` plus `Contents/Resources/AppIcon.icns`, signs `Contents/MacOS/tasktwine` then `TaskTwine.app` with identifier `io.github.tashimotor.tasktwine`, and verifies the bundle with `codesign --verify --strict --deep`. With `--install`, it copies `TaskTwine.app` into `/Applications` (or `~/Applications` if `/Applications` is not writable) via `ditto` and creates a symlink at `~/.local/bin/tasktwine` pointing to `<app_dir>/TaskTwine.app/Contents/MacOS/tasktwine`. Add `~/.local/bin` to your `PATH` if your shell does not find `tasktwine`.
+
+Build modes:
+
+- `./scripts/build-macos.sh [--install] [--app-dir <DIR>]`: builds both binaries, packages `TaskTwine.app`, and with `--install` installs the app bundle and symlinks `~/.local/bin/tasktwine`.
+- `./scripts/build-macos.sh --gui-only [--install] [--app-dir <DIR>]`: builds (and installs) the self-contained `TaskTwine.app` bundle including `Contents/MacOS/tasktwine` so the desktop app can manage the background `LaunchAgent`, without modifying `~/.local/bin/tasktwine`.
+- `./scripts/build-macos.sh --cli-only [--install]`: builds, validates, signs, and (with `--install`) copies a standalone `~/.local/bin/tasktwine` without compiling GPUI.
 
 <details>
-<summary>Recommended: sign with a local certificate so macOS remembers permissions across rebuilds</summary>
+<summary>Recommended: sign with a local certificate so macOS shares Keychain access and remembers permissions</summary>
 
-Ad-hoc signatures change on every rebuild, which can cause macOS to re-prompt for Keychain or Full Disk Access. Create a self-signed Code Signing certificate in Keychain Access (for example `TaskTwine Local Dev`), then pass its name when building:
+Ad-hoc signatures (`-`) change on every rebuild, and macOS login Keychain maintains separate ACLs for `Contents/MacOS/tasktwine-gui` and `Contents/MacOS/tasktwine`, which can cause repeated Keychain or Full Disk Access prompts. Create a self-signed Code Signing certificate in Keychain Access (for example `TaskTwine Local Dev`), then pass its name when building (or switch to `security.token_store = "file"`):
 
 ```bash
 TASKTWINE_SIGN_IDENTITY="TaskTwine Local Dev" ./scripts/build-macos.sh --install
@@ -90,9 +96,11 @@ TASKTWINE_SIGN_IDENTITY="TaskTwine Local Dev" ./scripts/build-macos.sh --install
 
 </details>
 
-### Run the interactive setup
+### Run the desktop app or interactive setup
 
-Launch TaskTwine in a terminal:
+Open `TaskTwine.app` from `/Applications` (or `~/Applications`) for the native GPUI desktop interface, which matches macOS Light and Dark appearance automatically and includes accounts, sync links, read-only task trees with subtasks, `Sync Runs (All)` history (up to 50 runs), manual/dry/full sync controls, `Diagnostics`, `Service & Logs`, `Settings`, `Setup Wizard`, and the `⌘K` command palette. Pass `--config <PATH>` to `TaskTwine.app/Contents/MacOS/tasktwine-gui` to open an alternate configuration file. Closing the window hides it while leaving the app in the Dock; press `⌘Q` to quit.
+
+Alternatively, launch TaskTwine in a terminal:
 
 ```bash
 tasktwine
@@ -158,7 +166,7 @@ tasktwine init --non-interactive --empty
 ## macOS permissions
 
 - **Reminders access**: macOS requests Reminders permission when you connect Apple Reminders or run a sync. Running `tasktwine status` or opening the interactive dashboard checks permission state without triggering system dialogs.
-- **Full Disk Access (optional)**: Grant Full Disk Access only if you want Apple Reminders subtask hierarchy to sync; without it, TaskTwine syncs lists in flat mode. macOS checks Full Disk Access separately for your terminal app during manual CLI commands and for `~/.local/bin/tasktwine` when `launchd` runs the background service. In `tasktwine`, select `Manage accounts`, then `apple:reminders`, and choose `Open Full Disk Access settings & reveal binary in Finder` to locate and add the binary.
+- **Full Disk Access (optional)**: Grant Full Disk Access only if you want Apple Reminders subtask hierarchy to sync; without it, TaskTwine syncs lists in flat mode. macOS checks Full Disk Access separately for your terminal app during manual CLI commands, for `TaskTwine.app` during manual syncs inside the desktop app, and for the daemon binary referenced by `LaunchAgent` (typically `TaskTwine.app/Contents/MacOS/tasktwine` or standalone `~/.local/bin/tasktwine`). In the desktop app, open `apple:reminders` or `Diagnostics` to reveal `TaskTwine.app` and the `tasktwine` CLI binary or open System Settings; in the terminal UI, select `Manage accounts`, then `apple:reminders`, and choose `Open Full Disk Access settings & reveal binary in Finder`.
 
 ## Configuration
 
@@ -238,7 +246,7 @@ You can revoke access at any time with `tasktwine auth logout --account <label>`
 - **Run full diagnostics**: Execute `tasktwine doctor` to check configuration validity, code signing, Keychain credentials, Google Tasks reachability, Reminders access, and subtask database permissions in one pass.
 - **Inspect background logs**: Run `tasktwine service logs --lines 100` to view recent output from the LaunchAgent daemon (default is `50` lines).
 - **After recreating a synced list**: Run `tasktwine sync --full` so TaskTwine refreshes list bindings after a list ID changes.
-- **Repeated permission prompts after rebuilding**: Sign the binary with a stable local certificate via `TASKTWINE_SIGN_IDENTITY` when running `./scripts/build-macos.sh --install`.
+- **Repeated permission prompts after rebuilding**: Sign the bundle or standalone CLI with a stable local certificate via `TASKTWINE_SIGN_IDENTITY` when running `./scripts/build-macos.sh --install`, or switch to `security.token_store = "file"`.
 
 ## Development, contributing, and license
 
