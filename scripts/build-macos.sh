@@ -68,6 +68,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+CALLER_PWD="$(pwd)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
@@ -98,13 +99,17 @@ warn_if_adhoc() {
 
 resolve_app_dir() {
   if [[ "${APP_DIR_EXPLICIT}" -eq 1 ]]; then
-    mkdir -p "${APP_DIR}"
-    (cd "${APP_DIR}" && pwd)
+    local requested_dir="${APP_DIR}"
+    if [[ "${requested_dir}" != /* ]]; then
+      requested_dir="${CALLER_PWD}/${requested_dir}"
+    fi
+    mkdir -p -- "${requested_dir}"
+    (cd -- "${requested_dir}" && pwd)
   elif [[ -w "/Applications" ]]; then
     echo "/Applications"
   else
-    mkdir -p "${HOME}/Applications"
-    (cd "${HOME}/Applications" && pwd)
+    mkdir -p -- "${HOME}/Applications"
+    (cd -- "${HOME}/Applications" && pwd)
   fi
 }
 
@@ -162,13 +167,32 @@ echo "Built ${APP_BUNDLE}"
 if [[ "${INSTALL}" -eq 1 ]]; then
   TARGET_APP_DIR="$(resolve_app_dir)"
   TARGET_APP="${TARGET_APP_DIR}/TaskTwine.app"
-  STAGING_APP="${TARGET_APP_DIR}/.TaskTwine.app.tmp.$$"
-  rm -rf "${STAGING_APP}"
-  trap 'rm -rf "${STAGING_APP}"' EXIT
+  STAGING_APP="${TARGET_APP_DIR}/.TaskTwine.app.staging.$$"
+  BACKUP_APP="${TARGET_APP_DIR}/.TaskTwine.app.backup.$$"
+
+  cleanup_install() {
+    if [[ -n "${BACKUP_APP}" && ( -e "${BACKUP_APP}" || -L "${BACKUP_APP}" ) && ! -e "${TARGET_APP}" && ! -L "${TARGET_APP}" ]]; then
+      mv -- "${BACKUP_APP}" "${TARGET_APP}" || true
+    fi
+    if [[ -n "${STAGING_APP}" ]]; then
+      rm -rf -- "${STAGING_APP}"
+    fi
+  }
+
+  rm -rf -- "${STAGING_APP}" "${BACKUP_APP}"
+  trap 'cleanup_install' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   ditto "${APP_BUNDLE}" "${STAGING_APP}"
-  rm -rf "${TARGET_APP}"
-  mv "${STAGING_APP}" "${TARGET_APP}"
-  trap - EXIT
+  if [[ -e "${TARGET_APP}" || -L "${TARGET_APP}" ]]; then
+    mv -- "${TARGET_APP}" "${BACKUP_APP}"
+  fi
+  mv -- "${STAGING_APP}" "${TARGET_APP}"
+  if [[ -e "${BACKUP_APP}" || -L "${BACKUP_APP}" ]]; then
+    rm -rf -- "${BACKUP_APP}"
+  fi
+  BACKUP_APP=""
+  trap - EXIT INT TERM
   echo "Installed ${TARGET_APP}"
 
   if [[ "${MODE}" == "default" ]]; then
