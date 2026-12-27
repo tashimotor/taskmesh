@@ -5,6 +5,7 @@ members = [
     "crates/tasktwine-macos",
     "crates/tasktwine-provider-google",
     "crates/tasktwine-provider-apple",
+    "crates/tasktwine-service",
     "crates/tasktwine-cli",
 ]
 
