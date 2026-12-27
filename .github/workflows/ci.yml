@@ -48,6 +48,6 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Run cross-platform clippy
-        run: cargo clippy -p taskmesh-core -p taskmesh-provider-google --all-targets -- -D warnings
+        run: cargo clippy -p tasktwine-core -p tasktwine-provider-google --all-targets -- -D warnings
       - name: Run cross-platform tests
-        run: cargo test -p taskmesh-core -p taskmesh-provider-google
+        run: cargo test -p tasktwine-core -p tasktwine-provider-google

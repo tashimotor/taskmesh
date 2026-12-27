@@ -1,5 +1,5 @@
 name: Bug report
-description: Report reproducible unexpected behavior in TaskMesh
+description: Report reproducible unexpected behavior in TaskTwine
 labels:
   - bug
 body:
@@ -28,14 +28,14 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: Provide your macOS version, Rust version, and `taskmesh --version` output.
+      description: Provide your macOS version, Rust version, and `tasktwine --version` output.
     validations:
       required: true
   - type: textarea
     id: doctor
     attributes:
       label: Sanitized doctor output (optional)
-      description: Paste `taskmesh doctor` output after removing client IDs, tokens, secrets, email addresses, and personal paths.
+      description: Paste `tasktwine doctor` output after removing client IDs, tokens, secrets, email addresses, and personal paths.
       render: text
     validations:
       required: false

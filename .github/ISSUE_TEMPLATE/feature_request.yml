@@ -1,5 +1,5 @@
 name: Feature request
-description: Propose a change within TaskMesh's bidirectional sync scope
+description: Propose a change within TaskTwine's bidirectional sync scope
 labels:
   - enhancement
 body:
@@ -14,7 +14,7 @@ body:
     id: proposal
     attributes:
       label: Proposed behavior
-      description: Describe how TaskMesh should behave and how it fits existing CLI or sync contracts.
+      description: Describe how TaskTwine should behave and how it fits existing CLI or sync contracts.
     validations:
       required: true
   - type: checkboxes

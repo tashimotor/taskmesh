@@ -2165,7 +2165,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "taskmesh-cli"
+name = "tasktwine-cli"
 version = "0.1.0"
 dependencies = [
  "chrono",
@@ -2173,10 +2173,10 @@ dependencies = [
  "directories",
  "inquire",
  "open",
- "taskmesh-core",
- "taskmesh-macos",
- "taskmesh-provider-apple",
- "taskmesh-provider-google",
+ "tasktwine-core",
+ "tasktwine-macos",
+ "tasktwine-provider-apple",
+ "tasktwine-provider-google",
  "tokio",
  "tracing",
  "tracing-appender",
@@ -2184,7 +2184,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "taskmesh-core"
+name = "tasktwine-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -2202,7 +2202,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "taskmesh-macos"
+name = "tasktwine-macos"
 version = "0.1.0"
 dependencies = [
  "block2",
@@ -2215,14 +2215,14 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
- "taskmesh-core",
+ "tasktwine-core",
  "tokio",
  "tracing",
  "uuid",
 ]
 
 [[package]]
-name = "taskmesh-provider-apple"
+name = "tasktwine-provider-apple"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -2234,14 +2234,14 @@ dependencies = [
  "objc2-event-kit",
  "objc2-foundation",
  "rusqlite",
- "taskmesh-core",
+ "tasktwine-core",
  "tokio",
  "tracing",
  "uuid",
 ]
 
 [[package]]
-name = "taskmesh-provider-google"
+name = "tasktwine-provider-google"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -2253,7 +2253,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "taskmesh-core",
+ "tasktwine-core",
  "tokio",
  "tracing",
  "url",

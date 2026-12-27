@@ -1,0 +1,24 @@
+[package]
+name = "tasktwine-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tasktwine"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+clap.workspace = true
+directories.workspace = true
+inquire.workspace = true
+open.workspace = true
+tasktwine-core.workspace = true
+tasktwine-macos.workspace = true
+tasktwine-provider-apple.workspace = true
+tasktwine-provider-google.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
