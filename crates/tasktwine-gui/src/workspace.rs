@@ -1,11 +1,13 @@
 //! Main GPUI workspace window shell, navigation sidebar, menus, and live refresh loop.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use chrono::Utc;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_kit::component::dialog::DialogButtonProps;
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::dialog::{DialogButtonProps, DialogId};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::select::{SearchableVec, Select, SelectItem, SelectState};
@@ -14,13 +16,15 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, TitleBar, WindowExt as _,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
+    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem, MouseButton, OsAction,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, SystemMenuType, Task, Window, WindowBounds, WindowOptions, div,
     prelude::FluentBuilder as _, px, size,
 };
-use tasktwine_core::config::{ConflictPolicy, SnoozeSyncMode, TokenStoreKind};
+use tasktwine_core::config::{
+    ConflictPolicy, DEFAULT_GOOGLE_ACCOUNT, SnoozeSyncMode, SubtasksSqliteMode, TokenStoreKind,
+};
 use tasktwine_core::model::{SyncEvent, SyncReport, TriggerKind};
 use tasktwine_core::store::SyncRunRecord;
 use tasktwine_service::dashboard::{
@@ -29,16 +33,30 @@ use tasktwine_service::dashboard::{
     refresh_live_state, should_show_apple_account,
 };
 use tasktwine_service::lock::is_sync_busy_error;
+use tasktwine_service::manage::{
+    OAUTH_LOGIN_TIMEOUT, authorize_google_account, list_google_containers, load_or_init_empty,
+    logout_google_account, remove_google_account,
+};
 use tasktwine_service::paths::AppPaths;
-use tasktwine_service::platform::{RemindersAccessState, SubtasksProbeState};
+use tasktwine_service::platform::{
+    self, PermissionTarget, RemindersAccessState, SubtasksProbeState,
+};
+use tasktwine_service::service::service_start;
 use tasktwine_service::sync::{SyncRequest, run_sync};
 use tasktwine_service::tasks::{LinkTasksState, load_link_tasks};
 
+use crate::modals::add_account::{open_add_account_dialog, open_import_client_secret_dialog};
+use crate::modals::link_editor::{open_add_link_dialog, open_edit_link_dialog};
 use crate::runtime::AppRuntime;
 use crate::state::{
-    Route, SyncProgressState, TaskFilter, WorkspaceState, default_route_for_snapshot,
+    OAuthPendingState, Route, SyncProgressState, TaskFilter, WorkspaceState,
+    default_route_for_snapshot,
 };
 use crate::theme::{TaskTwinePalette, apply_theme};
+use crate::views::account_view::{
+    GoogleAccountDetails, RemoteListsState, load_google_account_details, render_apple_account_view,
+    render_google_account_view,
+};
 use crate::views::link_view::{
     apply_sync_event, render_dry_run_card, render_link_workspace, render_sync_progress_banner,
 };
@@ -181,16 +199,25 @@ pub struct WorkspaceView {
     pub collapsed_task_parents: HashSet<String>,
     pub expanded_sync_runs: HashSet<String>,
     pub last_dry_run_group_filter: Option<String>,
+    pub google_account_details: HashMap<String, GoogleAccountDetails>,
+    pub google_remote_lists: HashMap<String, RemoteListsState>,
+    pub apple_remote_lists: RemoteListsState,
     initial_route_applied: bool,
     is_refreshing_live: bool,
     snapshot_generation: u64,
     tasks_generation: u64,
+    oauth_generation: u64,
+    account_details_generation: u64,
     _appearance_subscription: Subscription,
     _search_subscription: Subscription,
     _snapshot_task: Option<Task<()>>,
     _tasks_task: Option<Task<()>>,
     _sync_task: Option<Task<()>>,
     _sync_events_task: Option<Task<()>>,
+    _oauth_task: Option<Task<()>>,
+    _oauth_url_task: Option<Task<()>>,
+    _account_details_task: Option<Task<()>>,
+    _service_action_task: Option<Task<()>>,
     _live_refresh_task: Task<()>,
 }
 
@@ -325,16 +352,25 @@ impl WorkspaceView {
             collapsed_task_parents: HashSet::new(),
             expanded_sync_runs: HashSet::new(),
             last_dry_run_group_filter: None,
+            google_account_details: HashMap::new(),
+            google_remote_lists: HashMap::new(),
+            apple_remote_lists: RemoteListsState::Idle,
             initial_route_applied: false,
             is_refreshing_live: false,
             snapshot_generation: 0,
             tasks_generation: 0,
+            oauth_generation: 0,
+            account_details_generation: 0,
             _appearance_subscription: appearance_subscription,
             _search_subscription: search_subscription,
             _snapshot_task: None,
             _tasks_task: None,
             _sync_task: None,
             _sync_events_task: None,
+            _oauth_task: None,
+            _oauth_url_task: None,
+            _account_details_task: None,
+            _service_action_task: None,
             _live_refresh_task: live_refresh_task,
         };
         view.request_full_refresh(cx);
@@ -376,8 +412,20 @@ impl WorkspaceView {
                         view.state.reconcile_route(&snapshot);
                     }
                     view.state.capabilities = snapshot.capabilities;
+                    let valid_accounts: HashSet<&str> = snapshot
+                        .google_accounts
+                        .iter()
+                        .map(|entry| entry.account.as_str())
+                        .collect();
+                    view.google_account_details
+                        .retain(|account, _| valid_accounts.contains(account.as_str()));
+                    view.google_remote_lists
+                        .retain(|account, _| valid_accounts.contains(account.as_str()));
                     view.state.snapshot = Some(snapshot);
                     view.reload_active_link_tasks(cx);
+                    if let Route::GoogleAccount { account } = view.state.route.clone() {
+                        view.reload_google_account_details(account, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -448,17 +496,700 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Temporary stub invoked by the `Edit` action until the link editor dialog is connected.
-    pub fn open_edit_link_stub(
+    /// Opens the Add Account modal dialog.
+    pub fn open_add_account_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        open_add_account_dialog(self, window, cx);
+    }
+
+    /// Opens the Add Sync Link modal dialog.
+    pub fn open_add_link_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        open_add_link_dialog(self, window, cx);
+    }
+
+    /// Opens the Edit Sync Link modal dialog for `group_id`.
+    pub fn open_edit_link_dialog(
         &mut self,
         group_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.push_notification(
-            Notification::info(format!("Editing sync link '{group_id}' is not wired yet.")),
-            cx,
-        );
+        open_edit_link_dialog(self, group_id, window, cx);
+    }
+
+    /// Opens the Import `client_secret.json` dialog for `account`.
+    pub fn open_import_client_secret_dialog(
+        &mut self,
+        account: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        open_import_client_secret_dialog(self, &account, window, cx);
+    }
+
+    /// Navigates to `route`, loading route-specific metadata on demand.
+    pub(crate) fn open_route(&mut self, route: Route, cx: &mut Context<Self>) {
+        self.navigate(route, cx);
+    }
+
+    /// Loads non-secret credential, token expiry, and endpoint metadata for `account`.
+    pub fn reload_google_account_details(&mut self, account: String, cx: &mut Context<Self>) {
+        self.account_details_generation = self.account_details_generation.wrapping_add(1);
+        let generation = self.account_details_generation;
+        let paths = self.state.paths.clone();
+        let account_task = account.clone();
+        let (rx, _handle) = self
+            .runtime
+            .spawn_blocking(move || load_google_account_details(&paths, &account_task));
+
+        self._account_details_task = Some(cx.spawn(async move |this, cx| {
+            let result = rx.recv().await.ok();
+            let _ = this.update(cx, |view, cx| {
+                if view.account_details_generation != generation {
+                    return;
+                }
+                if let Some(details) = result {
+                    view.google_account_details.insert(account, details);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Launches non-blocking Google OAuth 2.0 PKCE authorization on the background Tokio runtime.
+    pub fn start_google_oauth(
+        &mut self,
+        account: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.oauth_pending.is_some() {
+            window.push_notification(
+                Notification::warning("Another Google sign-in is already waiting for completion."),
+                cx,
+            );
+            return;
+        }
+
+        self.oauth_generation = self.oauth_generation.wrapping_add(1);
+        let generation = self.oauth_generation;
+        let paths = self.state.paths.clone();
+        let account_task = account.clone();
+        let (url_tx, url_rx) = async_channel::bounded::<String>(1);
+
+        let (result_rx, handle) = self.runtime.spawn_future(async move {
+            authorize_google_account(&paths, &account_task, OAUTH_LOGIN_TIMEOUT, move |url| {
+                let _ = url_tx.send_blocking(url.to_string());
+                Ok(())
+            })
+            .await
+        });
+
+        self.runtime.set_active_oauth(Some(handle.clone()));
+        self.state.oauth_pending = Some(OAuthPendingState {
+            account: account.clone(),
+            authorization_url: None,
+            started_at: Utc::now(),
+            handle,
+        });
+        self.state.error_banner = None;
+
+        self._oauth_url_task = Some(cx.spawn(async move |this, cx| {
+            if let Ok(url) = url_rx.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    if view.oauth_generation != generation {
+                        return;
+                    }
+                    if let Some(pending) = view.state.oauth_pending.as_mut() {
+                        pending.authorization_url = Some(url.clone());
+                    }
+                    cx.open_url(&url);
+                    cx.notify();
+                });
+            }
+        }));
+
+        let account_done = account.clone();
+        self._oauth_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let outcome = result_rx.recv().await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.oauth_generation != generation {
+                    return;
+                }
+                view.state.oauth_pending = None;
+                view.runtime.set_active_oauth(None);
+                view._oauth_url_task = None;
+
+                match outcome {
+                    Ok(Ok(summary)) => {
+                        let refresh_note = if summary.has_refresh_token {
+                            "refresh token stored"
+                        } else {
+                            "no refresh token returned"
+                        };
+                        window.push_notification(
+                            Notification::success(format!(
+                                "Authorized google:{} ({refresh_note}).",
+                                summary.account
+                            )),
+                            cx,
+                        );
+                        view.reload_google_account_details(summary.account, cx);
+                        view.request_full_refresh(cx);
+                    }
+                    Ok(Err(err)) => {
+                        let detail = err.to_string();
+                        view.state.error_banner = Some(detail.clone());
+                        window.push_notification(
+                            Notification::error(format!(
+                                "OAuth sign-in failed for google:{account_done}: {detail}"
+                            )),
+                            cx,
+                        );
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        }));
+
+        cx.notify();
+    }
+
+    /// Cancels an active Google OAuth authorization flow and aborts its background Tokio task.
+    pub fn cancel_google_oauth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.oauth_generation = self.oauth_generation.wrapping_add(1);
+        self.state.oauth_pending = None;
+        self._oauth_task = None;
+        self._oauth_url_task = None;
+        self.runtime.cancel_active_oauth();
+        window.push_notification(Notification::info("Google sign-in cancelled."), cx);
+        cx.notify();
+    }
+
+    /// Copies only the pending OAuth authorization URL to the system clipboard.
+    pub fn copy_oauth_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(url) = self
+            .state
+            .oauth_pending
+            .as_ref()
+            .and_then(|pending| pending.authorization_url.clone())
+        else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
+        window.push_notification(Notification::info("Authorization URL copied."), cx);
+    }
+
+    /// Fetches remote Google Tasks lists for `account` on the background Tokio runtime.
+    pub fn load_google_remote_lists(
+        &mut self,
+        account: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.google_remote_lists
+            .insert(account.clone(), RemoteListsState::Loading);
+        cx.notify();
+
+        let paths = self.state.paths.clone();
+        let account_task = account.clone();
+        let (rx, _handle) = self
+            .runtime
+            .spawn_future(async move { list_google_containers(&paths, &account_task).await });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = rx.recv().await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                match outcome {
+                    Ok(Ok(lists)) => {
+                        let count = lists.len();
+                        view.google_remote_lists
+                            .insert(account.clone(), RemoteListsState::Loaded(lists));
+                        window.push_notification(
+                            Notification::info(format!(
+                                "Loaded {count} list{} for google:{account}.",
+                                if count == 1 { "" } else { "s" }
+                            )),
+                            cx,
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        let msg = err.to_string();
+                        view.google_remote_lists
+                            .insert(account.clone(), RemoteListsState::Error(msg.clone()));
+                        window.push_notification(
+                            Notification::error(format!(
+                                "Failed to load lists for google:{account}: {msg}"
+                            )),
+                            cx,
+                        );
+                    }
+                    Err(_) => {
+                        view.google_remote_lists.insert(
+                            account,
+                            RemoteListsState::Error(
+                                "Remote list loading task terminated unexpectedly.".to_string(),
+                            ),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Confirms and deletes the stored OAuth token for `account`.
+    pub fn confirm_logout_google_account(
+        &mut self,
+        account: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = self.state.paths.clone();
+        let runtime = self.runtime.clone();
+        let view_weak = cx.entity().downgrade();
+
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let account_title = account.clone();
+            let account_ok = account.clone();
+            let paths = paths.clone();
+            let runtime = runtime.clone();
+            let view_weak = view_weak.clone();
+
+            alert
+                .confirm()
+                .title(format!("Log out of google:{account_title}?"))
+                .description(
+                    "The stored OAuth token will be deleted. Client credentials and sync links remain unchanged.",
+                )
+                .ok_text("Log out")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Cancel")
+                .button_props(DialogButtonProps::default().on_ok(move |_, window, cx| {
+                    let paths = paths.clone();
+                    let account_task = account_ok.clone();
+                    let (rx, _handle) =
+                        runtime.spawn_blocking(move || logout_google_account(&paths, &account_task));
+                    let view_weak = view_weak.clone();
+                    let account_done = account_ok.clone();
+
+                    window
+                        .spawn(cx, async move |cx| {
+                            let outcome = rx.recv().await;
+                            let _ = cx.update(|window, cx| match outcome {
+                                Ok(Ok(())) => {
+                                    if let Some(view) = view_weak.upgrade() {
+                                        view.update(cx, |ws, cx| {
+                                            ws.notify_config_changed(
+                                                format!("Logged out of google:{account_done}."),
+                                                window,
+                                                cx,
+                                            );
+                                            ws.reload_google_account_details(account_done, cx);
+                                            ws.request_full_refresh(cx);
+                                        });
+                                    }
+                                }
+                                Ok(Err(err)) => {
+                                    window.push_notification(
+                                        Notification::error(format!("Log out failed: {err}")),
+                                        cx,
+                                    );
+                                }
+                                Err(_) => {
+                                    window.push_notification(
+                                        Notification::error(
+                                            "Log out task terminated unexpectedly.",
+                                        ),
+                                        cx,
+                                    );
+                                }
+                            });
+                        })
+                        .detach();
+                    true
+                }))
+        });
+    }
+
+    /// Opens the confirmation dialog to remove a Google account with optional credential purging.
+    pub fn confirm_remove_google_account(
+        &mut self,
+        account: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let linking_groups: Vec<String> = self
+            .state
+            .snapshot
+            .as_ref()
+            .map(|s| {
+                let prefix = format!("google:{account} [");
+                s.links
+                    .iter()
+                    .filter(|link| link.endpoints.iter().any(|ep| ep.starts_with(&prefix)))
+                    .map(|link| link.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let other_accounts_exist = self.state.snapshot.as_ref().is_some_and(|s| {
+            s.google_accounts
+                .iter()
+                .any(|entry| entry.account != account)
+        });
+
+        let palette = self.palette;
+        let paths = self.state.paths.clone();
+        let runtime = self.runtime.clone();
+        let view_weak = cx.entity().downgrade();
+        let body = cx.new(|_| RemoveAccountDialogBody {
+            palette,
+            account: account.clone(),
+            linking_groups: linking_groups.clone(),
+            other_accounts_exist,
+            purge_secrets: false,
+            submitting: false,
+            error: None,
+        });
+        let dialog_id_slot: std::rc::Rc<std::cell::Cell<Option<DialogId>>> =
+            std::rc::Rc::new(std::cell::Cell::new(None));
+        let body_for_render = body.clone();
+        let body_for_ok = body.clone();
+        let dialog_id_for_ok = dialog_id_slot.clone();
+        let title_account = account.clone();
+        let blocked_by_links = !linking_groups.is_empty();
+
+        let dialog_id = window.open_dialog(cx, move |dialog, _window, _cx| {
+            let body_submit = body_for_ok.clone();
+            let paths = paths.clone();
+            let runtime = runtime.clone();
+            let view_weak = view_weak.clone();
+            let dialog_id_slot = dialog_id_for_ok.clone();
+
+            dialog
+                .width(px(460.))
+                .overlay_closable(false)
+                .title(format!("Remove google:{title_account}?"))
+                .child(body_for_render.clone())
+                .button_props(
+                    DialogButtonProps::default()
+                        .show_cancel(true)
+                        .cancel_text("Cancel")
+                        .ok_text("Remove account")
+                        .ok_variant(ButtonVariant::Danger)
+                        .on_ok(move |_, window, cx| {
+                            if blocked_by_links {
+                                body_submit.update(cx, |state, cx| {
+                                    state.error = Some(
+                                        "Remove or edit the sync links using this account first."
+                                            .to_string(),
+                                    );
+                                    cx.notify();
+                                });
+                                return false;
+                            }
+                            let (submitting, purge_secrets, account) = {
+                                let state = body_submit.read(cx);
+                                (state.submitting, state.purge_secrets, state.account.clone())
+                            };
+                            if submitting {
+                                return false;
+                            }
+                            body_submit.update(cx, |state, cx| {
+                                state.submitting = true;
+                                state.error = None;
+                                cx.notify();
+                            });
+
+                            let dialog_id = dialog_id_slot.get();
+                            let paths = paths.clone();
+                            let account_task = account.clone();
+                            let (rx, _handle) = runtime.spawn_blocking(move || {
+                                remove_google_account(&paths, &account_task, purge_secrets)
+                            });
+                            let body_done = body_submit.clone();
+                            let view_weak = view_weak.clone();
+
+                            window
+                                .spawn(cx, async move |cx| {
+                                    let outcome = rx.recv().await;
+                                    let _ = cx.update(|window, cx| match outcome {
+                                        Ok(Ok(result)) => {
+                                            if let Some(id) = dialog_id {
+                                                window.close_dialog_by_id(id, cx);
+                                            } else {
+                                                window.close_dialog(cx);
+                                            }
+                                            let mut notes = Vec::new();
+                                            if result.removed_token {
+                                                notes.push("token removed");
+                                            }
+                                            if result.removed_client_credentials {
+                                                notes.push("client credentials purged");
+                                            }
+                                            if result.preserved_shared_default {
+                                                notes
+                                                    .push("shared 'default' credentials preserved");
+                                            }
+                                            let detail = if notes.is_empty() {
+                                                format!("Removed google:{account}.")
+                                            } else {
+                                                format!(
+                                                    "Removed google:{account} ({}).",
+                                                    notes.join(", ")
+                                                )
+                                            };
+                                            if let Some(view) = view_weak.upgrade() {
+                                                view.update(cx, |ws, cx| {
+                                                    ws.google_account_details.remove(&account);
+                                                    ws.google_remote_lists.remove(&account);
+                                                    ws.notify_config_changed(detail, window, cx);
+                                                    ws.request_full_refresh(cx);
+                                                });
+                                            }
+                                        }
+                                        Ok(Err(err)) => {
+                                            body_done.update(cx, |state, cx| {
+                                                state.submitting = false;
+                                                state.error = Some(err.to_string());
+                                                cx.notify();
+                                            });
+                                        }
+                                        Err(_) => {
+                                            body_done.update(cx, |state, cx| {
+                                                state.submitting = false;
+                                                state.error = Some(
+                                                    "Remove account task terminated unexpectedly."
+                                                        .to_string(),
+                                                );
+                                                cx.notify();
+                                            });
+                                        }
+                                    });
+                                })
+                                .detach();
+                            false
+                        }),
+                )
+        });
+        dialog_id_slot.set(Some(dialog_id));
+    }
+
+    /// Requests Reminders access if needed and loads Apple Reminders lists.
+    pub fn load_apple_remote_lists(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.capabilities.supports_apple_reminders {
+            return;
+        }
+        self.apple_remote_lists = RemoteListsState::Loading;
+        cx.notify();
+
+        let paths = self.state.paths.clone();
+        let (rx, _handle) = self.runtime.spawn_future(async move {
+            let config = load_or_init_empty(&paths.config_path).ok();
+            let (subtasks, snooze) = config
+                .map(|cfg| {
+                    (
+                        cfg.providers.apple.subtasks_sqlite,
+                        cfg.sync.snooze_sync_mode,
+                    )
+                })
+                .unwrap_or((SubtasksSqliteMode::default(), SnoozeSyncMode::default()));
+            let local = platform::build_local_provider(subtasks, snooze).ok_or_else(|| {
+                tasktwine_core::error::TaskTwineError::Internal(
+                    "Apple Reminders is unavailable on this platform".to_string(),
+                )
+            })?;
+            local.as_task_provider().list_containers().await
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = rx.recv().await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                match outcome {
+                    Ok(Ok(lists)) => {
+                        let count = lists.len();
+                        view.apple_remote_lists = RemoteListsState::Loaded(lists);
+                        window.push_notification(
+                            Notification::info(format!(
+                                "Loaded {count} Apple Reminders list{}.",
+                                if count == 1 { "" } else { "s" }
+                            )),
+                            cx,
+                        );
+                        view.request_full_refresh(cx);
+                    }
+                    Ok(Err(err)) => {
+                        let msg = err.to_string();
+                        view.apple_remote_lists = RemoteListsState::Error(msg.clone());
+                        window.push_notification(
+                            Notification::error(format!(
+                                "Failed to load Apple Reminders lists: {msg}"
+                            )),
+                            cx,
+                        );
+                        view.request_full_refresh(cx);
+                    }
+                    Err(_) => {
+                        view.apple_remote_lists = RemoteListsState::Error(
+                            "Apple Reminders list loading task terminated unexpectedly."
+                                .to_string(),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the OS privacy settings pane for `target`.
+    pub fn open_permission_settings_action(
+        &mut self,
+        target: PermissionTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = platform::open_permission_settings(target) {
+            window.push_notification(
+                Notification::error(format!("Could not open System Settings: {err}")),
+                cx,
+            );
+        }
+    }
+
+    /// Reveals the enclosing `TaskTwine.app` bundle in the platform file manager when bundled.
+    pub fn reveal_app_bundle_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let exe = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(err) => {
+                window.push_notification(
+                    Notification::error(format!("Could not locate executable path: {err}")),
+                    cx,
+                );
+                return;
+            }
+        };
+        let Some(bundle) = platform::enclosing_app_bundle(&exe) else {
+            window.push_notification(
+                Notification::info(
+                    "TaskTwine is not running from an .app bundle; showing the executable instead.",
+                ),
+                cx,
+            );
+            if let Err(err) = platform::reveal_in_file_manager(&exe) {
+                window.push_notification(
+                    Notification::error(format!("Could not reveal executable: {err}")),
+                    cx,
+                );
+            }
+            return;
+        };
+        if let Err(err) = platform::reveal_in_file_manager(&bundle) {
+            window.push_notification(
+                Notification::error(format!("Could not reveal TaskTwine.app: {err}")),
+                cx,
+            );
+        }
+    }
+
+    /// Reveals the resolved `tasktwine` CLI/daemon binary in the platform file manager.
+    pub fn reveal_cli_binary_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match platform::resolve_daemon_binary(None) {
+            Ok(path) => {
+                if let Err(err) = platform::reveal_in_file_manager(&path) {
+                    window.push_notification(
+                        Notification::error(format!("Could not reveal tasktwine CLI: {err}")),
+                        cx,
+                    );
+                }
+            }
+            Err(err) => {
+                window.push_notification(
+                    Notification::warning(format!("tasktwine CLI not found: {err}")),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Restarts the installed background service on the Tokio runtime.
+    pub fn restart_background_service(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let explicit_config = self.state.explicit_config.clone();
+        let (rx, _handle) = self
+            .runtime
+            .spawn_blocking(move || service_start(explicit_config.as_deref()));
+
+        self._service_action_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let outcome = rx.recv().await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                match outcome {
+                    Ok(Ok(())) => {
+                        window.push_notification(
+                            Notification::success("Background service restarted."),
+                            cx,
+                        );
+                        view.request_full_refresh(cx);
+                    }
+                    Ok(Err(err)) => {
+                        window.push_notification(
+                            Notification::error(format!(
+                                "Failed to restart background service: {err}"
+                            )),
+                            cx,
+                        );
+                    }
+                    Err(_) => {
+                        window.push_notification(
+                            Notification::error("Service restart task terminated unexpectedly."),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Shows a success notification and adds a `Restart service` action when the daemon is loaded.
+    pub fn notify_config_changed(
+        &mut self,
+        message: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let message = message.into();
+        let daemon_loaded = self.state.snapshot.as_ref().is_some_and(|snap| {
+            matches!(snap.service, ServiceSnapshot::Status { loaded: true, .. })
+        });
+        if daemon_loaded {
+            let view_weak = cx.entity().downgrade();
+            window.push_notification(
+                Notification::success(message)
+                    .title("Restart background service to apply changes")
+                    .action(move |_, _, cx| {
+                        let view_weak = view_weak.clone();
+                        let note_weak = cx.entity().downgrade();
+                        Button::new("toast-restart-service")
+                            .outline()
+                            .xsmall()
+                            .label("Restart service")
+                            .on_click(move |_, window, cx| {
+                                let _ = note_weak.update(cx, |note, cx| {
+                                    note.dismiss(window, cx);
+                                });
+                                if let Some(view) = view_weak.upgrade() {
+                                    view.update(cx, |ws, cx| {
+                                        ws.restart_background_service(window, cx);
+                                    });
+                                }
+                            })
+                    }),
+                cx,
+            );
+        } else {
+            window.push_notification(Notification::success(message), cx);
+        }
     }
 
     /// Launches a background sync (or read-only dry run) with live `SyncEvent` streaming.
@@ -811,12 +1542,19 @@ impl WorkspaceView {
             (_, Route::Link { .. }) => true,
             _ => false,
         };
+        let account_to_load = match &route {
+            Route::GoogleAccount { account } => Some(account.clone()),
+            _ => None,
+        };
         self.state.route = route;
         self.state.status_banner = None;
         if link_changed {
             self.state.selected_task_id = None;
             self.state.link_tasks = None;
             self.reload_active_link_tasks(cx);
+        }
+        if let Some(account) = account_to_load {
+            self.reload_google_account_details(account, cx);
         }
         cx.notify();
     }
@@ -1178,18 +1916,17 @@ impl WorkspaceView {
                     .child(title.to_uppercase()),
             )
             .when_some(add_id, |this, id| {
-                let target_label = if id == "sidebar-add-account" {
-                    "Add Account dialog is available in the account management workflow."
-                } else {
-                    "Add Sync Link dialog is available in the link management workflow."
-                };
                 this.child(
                     Button::new(id)
                         .ghost()
                         .xsmall()
                         .icon(IconName::Plus)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.show_pending_notice(target_label, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if id == "sidebar-add-account" {
+                                this.open_add_account_dialog(window, cx);
+                            } else {
+                                this.open_add_link_dialog(window, cx);
+                            }
                         })),
                 )
             })
@@ -1452,64 +2189,13 @@ impl WorkspaceView {
     fn render_content(&self, cx: &mut Context<Self>) -> AnyElement {
         match &self.state.route {
             Route::Link { group_id } => render_link_workspace(self, group_id, cx),
-            Route::GoogleAccount { account } => self
-                .render_google_account_placeholder(account, cx)
-                .into_any_element(),
-            Route::AppleAccount => self.render_apple_account_placeholder(cx).into_any_element(),
+            Route::GoogleAccount { account } => render_google_account_view(self, account, cx),
+            Route::AppleAccount => render_apple_account_view(self, cx),
             Route::Diagnostics => self.render_diagnostics_placeholder(cx).into_any_element(),
             Route::ServiceLogs => self.render_service_logs_placeholder(cx).into_any_element(),
             Route::Settings => self.render_settings_placeholder(cx).into_any_element(),
             Route::Onboarding => self.render_onboarding_placeholder(cx).into_any_element(),
         }
-    }
-
-    fn render_google_account_placeholder(
-        &self,
-        account: &str,
-        _cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let detail = self
-            .state
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.google_accounts.iter().find(|a| a.account == account))
-            .map(|acct| {
-                format!(
-                    "Credentials: {} · Token: {}",
-                    if acct.has_client_credentials {
-                        "present"
-                    } else {
-                        "missing"
-                    },
-                    if acct.has_token { "present" } else { "missing" }
-                )
-            })
-            .unwrap_or_else(|| "Account status unavailable.".to_string());
-        self.render_placeholder_card(
-            &format!("google:{account}"),
-            &detail,
-            "OAuth sign-in, remote list inspection, credential import, and removal render here.",
-        )
-    }
-
-    fn render_apple_account_placeholder(&self, _cx: &mut Context<Self>) -> impl IntoElement {
-        let detail = self
-            .state
-            .snapshot
-            .as_ref()
-            .map(|s| {
-                let (label, _) = apple_account_status_meta(&s.apple);
-                format!(
-                    "EventKit access: {:?} · Subtasks SQLite: {label}",
-                    s.apple.reminders_auth
-                )
-            })
-            .unwrap_or_else(|| "Apple Reminders status unavailable.".to_string());
-        self.render_placeholder_card(
-            "apple:reminders",
-            &detail,
-            "Reminders permission controls, Full Disk Access links, and list inspection render here.",
-        )
     }
 
     fn render_diagnostics_placeholder(&self, _cx: &mut Context<Self>) -> impl IntoElement {
@@ -1969,7 +2655,93 @@ impl Render for WorkspaceView {
     }
 }
 
-fn google_account_status_meta(acct: &GoogleAccountSnapshot) -> (String, StatusTone) {
+struct RemoveAccountDialogBody {
+    palette: TaskTwinePalette,
+    account: String,
+    linking_groups: Vec<String>,
+    other_accounts_exist: bool,
+    purge_secrets: bool,
+    submitting: bool,
+    error: Option<String>,
+}
+
+impl Render for RemoveAccountDialogBody {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.palette;
+        let blocked = !self.linking_groups.is_empty();
+        let shared_note = if self.account == DEFAULT_GOOGLE_ACCOUNT && self.other_accounts_exist {
+            "Other Google accounts remain configured, so shared 'default' client credentials will be preserved."
+        } else if self.other_accounts_exist {
+            "Shared 'default' client credentials are preserved while other Google accounts remain configured."
+        } else {
+            "This is the last Google account. Checking Purge client credentials also removes orphaned 'default' credentials."
+        };
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(palette.text_muted_color())
+                    .child(format!(
+                        "Remove google:{} from config.toml and delete its stored OAuth token. Remote Google Tasks are never deleted.",
+                        self.account
+                    )),
+            )
+            .when(blocked, |this| {
+                this.child(
+                    div()
+                        .p(px(10.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(palette.status_warn_color().opacity(0.35))
+                        .bg(palette.status_warn_bg_color())
+                        .text_size(px(12.))
+                        .text_color(palette.text_color())
+                        .child(format!(
+                            "This account is still used by sync link(s): {}. Remove or edit those links before deleting the account.",
+                            self.linking_groups.join(", ")
+                        )),
+                )
+            })
+            .child(
+                Checkbox::new("remove-acct-purge-secrets")
+                    .checked(self.purge_secrets)
+                    .disabled(blocked || self.submitting)
+                    .label("Purge client credentials")
+                    .on_click(cx.listener(|this, checked, _, cx| {
+                        this.purge_secrets = *checked;
+                        cx.notify();
+                    })),
+            )
+            .when(self.purge_secrets && !blocked, |this| {
+                this.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(palette.text_subtle_color())
+                        .child(shared_note),
+                )
+            })
+            .when_some(self.error.clone(), |this, err| {
+                this.child(
+                    div()
+                        .p(px(9.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(palette.status_err_color().opacity(0.35))
+                        .bg(palette.status_err_bg_color())
+                        .text_size(px(12.))
+                        .text_color(palette.status_err_color())
+                        .child(err),
+                )
+            })
+    }
+}
+
+pub(crate) fn google_account_status_meta(acct: &GoogleAccountSnapshot) -> (String, StatusTone) {
     if acct.error.is_some() {
         ("err".to_string(), StatusTone::Err)
     } else if !acct.has_client_credentials {

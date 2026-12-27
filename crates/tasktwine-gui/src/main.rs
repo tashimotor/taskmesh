@@ -1,5 +1,6 @@
 //! Entry point for the TaskTwine GPUI desktop application.
 
+mod modals;
 mod runtime;
 mod state;
 mod theme;

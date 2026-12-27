@@ -304,7 +304,7 @@ pub fn render_link_workspace(
                                 .disabled(sync_busy)
                                 .label("Edit")
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_edit_link_stub(&edit_group, window, cx);
+                                    this.open_edit_link_dialog(&edit_group, window, cx);
                                 })),
                         )
                         .child(

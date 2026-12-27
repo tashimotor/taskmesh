@@ -87,20 +87,81 @@ impl AppRuntime {
         )
     }
 
-    /// Registers an active OAuth task handle so quitting the application can cancel it.
-    #[allow(dead_code)]
+    /// Registers an active OAuth task handle so quitting or restarting auth cancels the prior task.
     pub fn set_active_oauth(&self, handle: Option<CancellableHandle>) {
-        if let Ok(mut slot) = self.active_oauth.lock() {
-            *slot = handle;
+        let replaced = {
+            let mut slot = self
+                .active_oauth
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            std::mem::replace(&mut *slot, handle)
+        };
+        if let Some(previous) = replaced {
+            previous.cancel();
         }
     }
 
     /// Cancels any active OAuth wait handle registered with the runtime.
     pub fn cancel_active_oauth(&self) {
-        if let Ok(mut slot) = self.active_oauth.lock()
-            && let Some(handle) = slot.take()
-        {
+        let active = {
+            let mut slot = self
+                .active_oauth
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            slot.take()
+        };
+        if let Some(handle) = active {
             handle.cancel();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::time::Duration;
+
+    use super::AppRuntime;
+
+    #[test]
+    fn set_active_oauth_cancels_replaced_handle_and_recovers_poisoned_mutex() {
+        let runtime = AppRuntime::new().unwrap();
+        let (_rx1, handle1) = runtime.spawn_future(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let (_rx2, handle2) = runtime.spawn_future(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+
+        runtime.set_active_oauth(Some(handle1.clone()));
+        runtime.set_active_oauth(Some(handle2.clone()));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !handle1.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            handle1.is_finished(),
+            "replaced OAuth handle must be cancelled"
+        );
+        assert!(
+            !handle2.is_finished(),
+            "new OAuth handle must remain active"
+        );
+
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = runtime.active_oauth.lock().unwrap();
+            panic!("poison mutex");
+        }));
+
+        runtime.cancel_active_oauth();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !handle2.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            handle2.is_finished(),
+            "cancel_active_oauth must recover from poisoned mutex"
+        );
     }
 }
