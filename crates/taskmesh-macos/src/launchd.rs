@@ -3,6 +3,8 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", test))]
+use std::time::Duration;
 
 use directories::BaseDirs;
 use taskmesh_core::error::{Result, TaskMeshError};
@@ -10,6 +12,178 @@ use uuid::Uuid;
 
 /// Default LaunchAgent label for the TaskMesh background daemon.
 pub const LAUNCH_AGENT_LABEL: &str = "io.github.tashimotor.taskmesh";
+
+#[cfg(any(target_os = "macos", test))]
+const BOOTOUT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+#[cfg(any(target_os = "macos", test))]
+const BOOTOUT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(any(target_os = "macos", test))]
+const BOOTSTRAP_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(500),
+];
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommandOutcome {
+    success: bool,
+    detail: String,
+}
+
+#[cfg(any(target_os = "macos", test))]
+trait LaunchctlOps {
+    fn is_loaded(&mut self, target: &str) -> Result<bool>;
+    fn bootout(&mut self, target: &str) -> Result<CommandOutcome>;
+    fn bootstrap(&mut self, domain: &str, plist_path: &str) -> Result<CommandOutcome>;
+    fn kickstart(&mut self, target: &str) -> Result<CommandOutcome>;
+    fn sleep(&mut self, duration: Duration);
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_bootout_in_progress_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("operation already in progress")
+        || lower.contains("operation now in progress")
+        || lower.contains("boot-out failed: 36")
+        || lower.contains("boot-out failed: 37")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_retryable_bootstrap_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("operation already in progress")
+        || lower.contains("operation now in progress")
+        || lower.contains("bootstrap failed: 37")
+        || lower.contains("bootstrap failed: 5")
+        || lower.contains("input/output error")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn bootout_and_wait(
+    ops: &mut impl LaunchctlOps,
+    label: &str,
+    target: &str,
+    poll_interval: Duration,
+    timeout: Duration,
+) -> Result<()> {
+    if !ops.is_loaded(target)? {
+        return Ok(());
+    }
+    let outcome = ops.bootout(target)?;
+    if !outcome.success {
+        if !ops.is_loaded(target)? {
+            return Ok(());
+        }
+        if !is_bootout_in_progress_error(&outcome.detail) {
+            return Err(TaskMeshError::Internal(format!(
+                "launchctl bootout failed: {}",
+                outcome.detail
+            )));
+        }
+    }
+
+    let mut waited = Duration::ZERO;
+    while ops.is_loaded(target)? {
+        if waited >= timeout || poll_interval.is_zero() {
+            return Err(TaskMeshError::Internal(format!(
+                "timed out waiting for LaunchAgent '{label}' to unload after launchctl bootout"
+            )));
+        }
+        ops.sleep(poll_interval);
+        waited = waited.saturating_add(poll_interval);
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn bootstrap_with_retry(
+    ops: &mut impl LaunchctlOps,
+    domain: &str,
+    plist_path: &str,
+    retry_delays: &[Duration],
+) -> Result<std::result::Result<(), String>> {
+    let mut attempt = 0usize;
+    loop {
+        let outcome = ops.bootstrap(domain, plist_path)?;
+        if outcome.success {
+            return Ok(Ok(()));
+        }
+        if attempt < retry_delays.len() && is_retryable_bootstrap_error(&outcome.detail) {
+            ops.sleep(retry_delays[attempt]);
+            attempt += 1;
+            continue;
+        }
+        return Ok(Err(outcome.detail));
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn install_with_ops(
+    ops: &mut impl LaunchctlOps,
+    label: &str,
+    domain: &str,
+    plist_path: &str,
+    poll_interval: Duration,
+    unload_timeout: Duration,
+    retry_delays: &[Duration],
+) -> Result<()> {
+    let target = format!("{domain}/{label}");
+    bootout_and_wait(ops, label, &target, poll_interval, unload_timeout)?;
+    if let Err(detail) = bootstrap_with_retry(ops, domain, plist_path, retry_delays)? {
+        return Err(TaskMeshError::Internal(format!(
+            "launchctl bootstrap failed: {detail}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn stop_with_ops(
+    ops: &mut impl LaunchctlOps,
+    label: &str,
+    domain: &str,
+    poll_interval: Duration,
+    unload_timeout: Duration,
+) -> Result<()> {
+    let target = format!("{domain}/{label}");
+    bootout_and_wait(ops, label, &target, poll_interval, unload_timeout)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn start_with_ops(
+    ops: &mut impl LaunchctlOps,
+    label: &str,
+    domain: &str,
+    plist_path: &str,
+    plist_exists: bool,
+    retry_delays: &[Duration],
+) -> Result<()> {
+    let target = format!("{domain}/{label}");
+    if ops.is_loaded(&target)? {
+        let outcome = ops.kickstart(&target)?;
+        if !outcome.success {
+            return Err(TaskMeshError::Internal(format!(
+                "failed to start LaunchAgent '{label}': {}",
+                outcome.detail
+            )));
+        }
+        return Ok(());
+    }
+    if !plist_exists {
+        return Err(TaskMeshError::NotFound(format!(
+            "LaunchAgent plist not found at {plist_path}"
+        )));
+    }
+    if let Err(detail) = bootstrap_with_retry(ops, domain, plist_path, retry_delays)? {
+        return Err(TaskMeshError::Internal(format!(
+            "failed to start LaunchAgent '{label}': {detail}"
+        )));
+    }
+    Ok(())
+}
 
 /// Configuration describing a user LaunchAgent installation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,20 +358,15 @@ pub fn install(cfg: &LaunchAgentConfig) -> Result<()> {
         let plist_path = write_plist_atomic(cfg)?;
         let plist_str = validate_absolute_path(&plist_path, "plist_path")?;
         let domain = gui_domain()?;
-        let target = format!("{domain}/{}", cfg.label);
-
-        if imp::is_loaded(&target)? {
-            let _ = imp::run_launchctl(&["bootout", &target])?;
-        }
-
-        let output = imp::run_launchctl(&["bootstrap", &domain, plist_str])?;
-        if !output.status.success() {
-            return Err(TaskMeshError::Internal(format!(
-                "launchctl bootstrap failed: {}",
-                imp::command_error_summary(&output)
-            )));
-        }
-        Ok(())
+        install_with_ops(
+            &mut imp::SystemLaunchctl,
+            &cfg.label,
+            &domain,
+            plist_str,
+            BOOTOUT_POLL_INTERVAL,
+            BOOTOUT_WAIT_TIMEOUT,
+            BOOTSTRAP_RETRY_DELAYS,
+        )
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -237,27 +406,14 @@ pub fn start(cfg: &LaunchAgentConfig) -> Result<()> {
         validate_label(&cfg.label)?;
         let plist_str = validate_absolute_path(&cfg.plist_path, "plist_path")?;
         let domain = gui_domain()?;
-        let target = format!("{domain}/{}", cfg.label);
-
-        let output = if imp::is_loaded(&target)? {
-            imp::run_launchctl(&["kickstart", "-k", &target])?
-        } else {
-            if !cfg.plist_path.exists() {
-                return Err(TaskMeshError::NotFound(format!(
-                    "LaunchAgent plist not found at {}",
-                    cfg.plist_path.display()
-                )));
-            }
-            imp::run_launchctl(&["bootstrap", &domain, plist_str])?
-        };
-        if !output.status.success() {
-            return Err(TaskMeshError::Internal(format!(
-                "failed to start LaunchAgent '{}': {}",
-                cfg.label,
-                imp::command_error_summary(&output)
-            )));
-        }
-        Ok(())
+        start_with_ops(
+            &mut imp::SystemLaunchctl,
+            &cfg.label,
+            &domain,
+            plist_str,
+            cfg.plist_path.exists(),
+            BOOTSTRAP_RETRY_DELAYS,
+        )
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -274,19 +430,13 @@ pub fn stop(cfg: &LaunchAgentConfig) -> Result<()> {
     {
         validate_label(&cfg.label)?;
         let domain = gui_domain()?;
-        let target = format!("{domain}/{}", cfg.label);
-
-        if !imp::is_loaded(&target)? {
-            return Ok(());
-        }
-        let output = imp::run_launchctl(&["bootout", &target])?;
-        if !output.status.success() {
-            return Err(TaskMeshError::Internal(format!(
-                "launchctl bootout failed: {}",
-                imp::command_error_summary(&output)
-            )));
-        }
-        Ok(())
+        stop_with_ops(
+            &mut imp::SystemLaunchctl,
+            &cfg.label,
+            &domain,
+            BOOTOUT_POLL_INTERVAL,
+            BOOTOUT_WAIT_TIMEOUT,
+        )
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -386,8 +536,35 @@ fn escape_xml(input: &str) -> String {
 #[cfg(target_os = "macos")]
 mod imp {
     use std::process::{Command, Output};
+    use std::time::Duration;
 
     use taskmesh_core::error::{Result, TaskMeshError};
+
+    use super::{CommandOutcome, LaunchctlOps};
+
+    pub(super) struct SystemLaunchctl;
+
+    impl LaunchctlOps for SystemLaunchctl {
+        fn is_loaded(&mut self, target: &str) -> Result<bool> {
+            Ok(run_launchctl(&["print", target])?.status.success())
+        }
+
+        fn bootout(&mut self, target: &str) -> Result<CommandOutcome> {
+            run_launchctl_outcome(&["bootout", target])
+        }
+
+        fn bootstrap(&mut self, domain: &str, plist_path: &str) -> Result<CommandOutcome> {
+            run_launchctl_outcome(&["bootstrap", domain, plist_path])
+        }
+
+        fn kickstart(&mut self, target: &str) -> Result<CommandOutcome> {
+            run_launchctl_outcome(&["kickstart", "-k", target])
+        }
+
+        fn sleep(&mut self, duration: Duration) {
+            std::thread::sleep(duration);
+        }
+    }
 
     pub(super) fn current_uid() -> Result<String> {
         let output = Command::new("id").arg("-u").output()?;
@@ -410,8 +587,12 @@ mod imp {
         Ok(Command::new("launchctl").args(args).output()?)
     }
 
-    pub(super) fn is_loaded(target: &str) -> Result<bool> {
-        Ok(run_launchctl(&["print", target])?.status.success())
+    fn run_launchctl_outcome(args: &[&str]) -> Result<CommandOutcome> {
+        let output = run_launchctl(args)?;
+        Ok(CommandOutcome {
+            success: output.status.success(),
+            detail: command_error_summary(&output),
+        })
     }
 
     pub(super) fn command_error_summary(output: &Output) -> String {
@@ -671,5 +852,315 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(entries.len(), 1);
+    }
+
+    struct MockLaunchctl {
+        loaded_sequence: std::collections::VecDeque<bool>,
+        last_loaded: bool,
+        bootout_results: std::collections::VecDeque<CommandOutcome>,
+        bootstrap_results: std::collections::VecDeque<CommandOutcome>,
+        kickstart_results: std::collections::VecDeque<CommandOutcome>,
+        fail_bootstrap_while_loaded: bool,
+        calls: Vec<String>,
+        sleeps: Vec<Duration>,
+    }
+
+    impl MockLaunchctl {
+        fn new(loaded_sequence: impl Into<Vec<bool>>) -> Self {
+            let seq: std::collections::VecDeque<bool> = loaded_sequence.into().into();
+            let last_loaded = seq.back().copied().unwrap_or(false);
+            Self {
+                loaded_sequence: seq,
+                last_loaded,
+                bootout_results: std::collections::VecDeque::new(),
+                bootstrap_results: std::collections::VecDeque::new(),
+                kickstart_results: std::collections::VecDeque::new(),
+                fail_bootstrap_while_loaded: false,
+                calls: Vec::new(),
+                sleeps: Vec::new(),
+            }
+        }
+
+        fn current_loaded(&self) -> bool {
+            self.loaded_sequence
+                .front()
+                .copied()
+                .unwrap_or(self.last_loaded)
+        }
+    }
+
+    impl LaunchctlOps for MockLaunchctl {
+        fn is_loaded(&mut self, target: &str) -> Result<bool> {
+            self.calls.push(format!("is_loaded:{target}"));
+            let value = self.loaded_sequence.pop_front().unwrap_or(self.last_loaded);
+            self.last_loaded = value;
+            Ok(value)
+        }
+
+        fn bootout(&mut self, target: &str) -> Result<CommandOutcome> {
+            self.calls.push(format!("bootout:{target}"));
+            Ok(self.bootout_results.pop_front().unwrap_or(CommandOutcome {
+                success: true,
+                detail: String::new(),
+            }))
+        }
+
+        fn bootstrap(&mut self, domain: &str, plist_path: &str) -> Result<CommandOutcome> {
+            self.calls.push(format!("bootstrap:{domain}:{plist_path}"));
+            if self.fail_bootstrap_while_loaded && self.current_loaded() {
+                return Ok(CommandOutcome {
+                    success: false,
+                    detail: "Bootstrap failed: 37: Operation already in progress".to_string(),
+                });
+            }
+            Ok(self
+                .bootstrap_results
+                .pop_front()
+                .unwrap_or(CommandOutcome {
+                    success: true,
+                    detail: String::new(),
+                }))
+        }
+
+        fn kickstart(&mut self, target: &str) -> Result<CommandOutcome> {
+            self.calls.push(format!("kickstart:{target}"));
+            Ok(self
+                .kickstart_results
+                .pop_front()
+                .unwrap_or(CommandOutcome {
+                    success: true,
+                    detail: String::new(),
+                }))
+        }
+
+        fn sleep(&mut self, duration: Duration) {
+            self.calls.push(format!("sleep:{}ms", duration.as_millis()));
+            self.sleeps.push(duration);
+        }
+    }
+
+    #[test]
+    fn install_waits_for_bootout_unload_before_bootstrap() {
+        let mut ops = MockLaunchctl::new([true, true, true, false]);
+        ops.fail_bootstrap_while_loaded = true;
+
+        install_with_ops(
+            &mut ops,
+            LAUNCH_AGENT_LABEL,
+            "gui/501",
+            "/tmp/test.plist",
+            Duration::from_millis(50),
+            Duration::from_millis(500),
+            BOOTSTRAP_RETRY_DELAYS,
+        )
+        .unwrap();
+
+        assert_eq!(ops.sleeps.len(), 2);
+        let bootout_idx = ops
+            .calls
+            .iter()
+            .position(|c| c.starts_with("bootout:"))
+            .unwrap();
+        let bootstrap_idx = ops
+            .calls
+            .iter()
+            .position(|c| c.starts_with("bootstrap:"))
+            .unwrap();
+        assert!(bootout_idx < bootstrap_idx);
+        assert_eq!(
+            ops.calls
+                .iter()
+                .filter(|c| c.starts_with("bootstrap:"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn install_retries_transient_bootstrap_errors() {
+        let mut ops = MockLaunchctl::new([false]);
+        ops.bootstrap_results.push_back(CommandOutcome {
+            success: false,
+            detail: "Bootstrap failed: 37: Operation already in progress".to_string(),
+        });
+        ops.bootstrap_results.push_back(CommandOutcome {
+            success: false,
+            detail: "Bootstrap failed: 5: Input/output error".to_string(),
+        });
+        ops.bootstrap_results.push_back(CommandOutcome {
+            success: true,
+            detail: String::new(),
+        });
+
+        install_with_ops(
+            &mut ops,
+            LAUNCH_AGENT_LABEL,
+            "gui/501",
+            "/tmp/test.plist",
+            Duration::from_millis(50),
+            Duration::from_millis(500),
+            BOOTSTRAP_RETRY_DELAYS,
+        )
+        .unwrap();
+
+        assert_eq!(ops.sleeps.len(), 2);
+        assert_eq!(
+            ops.calls
+                .iter()
+                .filter(|c| c.starts_with("bootstrap:"))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn install_does_not_retry_permanent_bootstrap_error() {
+        let mut ops = MockLaunchctl::new([false]);
+        ops.bootstrap_results.push_back(CommandOutcome {
+            success: false,
+            detail: "Bootstrap failed: 125: Domain does not support specified action".to_string(),
+        });
+
+        let err = install_with_ops(
+            &mut ops,
+            LAUNCH_AGENT_LABEL,
+            "gui/501",
+            "/tmp/test.plist",
+            Duration::from_millis(50),
+            Duration::from_millis(500),
+            BOOTSTRAP_RETRY_DELAYS,
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, TaskMeshError::Internal(_)));
+        assert!(err.to_string().contains("launchctl bootstrap failed:"));
+        assert!(ops.sleeps.is_empty());
+        assert_eq!(
+            ops.calls
+                .iter()
+                .filter(|c| c.starts_with("bootstrap:"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn install_errors_when_bootout_unload_times_out() {
+        let mut ops = MockLaunchctl::new([true]);
+
+        let err = install_with_ops(
+            &mut ops,
+            LAUNCH_AGENT_LABEL,
+            "gui/501",
+            "/tmp/test.plist",
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            BOOTSTRAP_RETRY_DELAYS,
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, TaskMeshError::Internal(_)));
+        assert!(err.to_string().contains("timed out waiting"));
+        assert!(
+            !ops.calls.iter().any(|c| c.starts_with("bootstrap:")),
+            "expected zero bootstrap calls on unload timeout"
+        );
+    }
+
+    #[test]
+    fn stop_waits_for_unload_after_bootout() {
+        let mut ops = MockLaunchctl::new([true, true, false]);
+
+        stop_with_ops(
+            &mut ops,
+            LAUNCH_AGENT_LABEL,
+            "gui/501",
+            Duration::from_millis(50),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+
+        assert_eq!(ops.sleeps.len(), 1);
+    }
+
+    #[test]
+    fn stop_tolerates_service_disappearing_before_bootout_and_propagates_real_errors() {
+        let mut disappeared = MockLaunchctl::new([true, false]);
+        disappeared.bootout_results.push_back(CommandOutcome {
+            success: false,
+            detail: "Boot-out failed: 3: No such process".to_string(),
+        });
+        stop_with_ops(
+            &mut disappeared,
+            LAUNCH_AGENT_LABEL,
+            "gui/501",
+            Duration::from_millis(50),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        assert!(disappeared.sleeps.is_empty());
+
+        let mut real_error = MockLaunchctl::new([true, true]);
+        real_error.bootout_results.push_back(CommandOutcome {
+            success: false,
+            detail: "Boot-out failed: 1: Operation not permitted".to_string(),
+        });
+        let err = stop_with_ops(
+            &mut real_error,
+            LAUNCH_AGENT_LABEL,
+            "gui/501",
+            Duration::from_millis(50),
+            Duration::from_millis(500),
+        )
+        .unwrap_err();
+        assert!(matches!(err, TaskMeshError::Internal(_)));
+        assert!(err.to_string().contains("launchctl bootout failed"));
+
+        let mut in_progress = MockLaunchctl::new([true, true, true, false]);
+        in_progress.bootout_results.push_back(CommandOutcome {
+            success: false,
+            detail: "Boot-out failed: 37: Operation already in progress".to_string(),
+        });
+        stop_with_ops(
+            &mut in_progress,
+            LAUNCH_AGENT_LABEL,
+            "gui/501",
+            Duration::from_millis(50),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        assert_eq!(in_progress.sleeps.len(), 1);
+    }
+
+    #[test]
+    fn start_retries_transient_bootstrap_error_when_unloaded() {
+        let mut ops = MockLaunchctl::new([false]);
+        ops.bootstrap_results.push_back(CommandOutcome {
+            success: false,
+            detail: "Bootstrap failed: 37: Operation already in progress".to_string(),
+        });
+        ops.bootstrap_results.push_back(CommandOutcome {
+            success: true,
+            detail: String::new(),
+        });
+
+        start_with_ops(
+            &mut ops,
+            LAUNCH_AGENT_LABEL,
+            "gui/501",
+            "/tmp/test.plist",
+            true,
+            BOOTSTRAP_RETRY_DELAYS,
+        )
+        .unwrap();
+
+        assert_eq!(ops.sleeps.len(), 1);
+        assert_eq!(
+            ops.calls
+                .iter()
+                .filter(|c| c.starts_with("bootstrap:"))
+                .count(),
+            2
+        );
     }
 }
