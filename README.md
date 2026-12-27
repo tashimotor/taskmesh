@@ -20,7 +20,7 @@
   <a href="#daily-use">Daily use</a> &middot;
   <a href="#configuration">Configuration</a> &middot;
   <a href="#privacy-and-security">Privacy</a> &middot;
-  <a href="https://tashimotor.github.io/tasktwine/">Website</a>
+  <a href="https://tasktwine.io/">Website</a>
 </p>
 
 <p>
@@ -231,7 +231,7 @@ TaskTwine runs locally on your Mac with no developer-hosted servers, analytics, 
 
 OAuth tokens and imported client credentials live in the macOS Keychain under service `io.github.tashimotor.tasktwine`, or in `0600` files when you configure `security.token_store = "file"`. TaskTwine redacts tokens, authorization codes, and client secrets from logs and error output.
 
-You can revoke access at any time with `tasktwine auth logout --account <label>`, remove stored credentials with `tasktwine account remove <label> --purge-secrets`, or revoke TaskTwine under Google Account third-party connections. Read the [Privacy Policy](https://tashimotor.github.io/tasktwine/privacy.html) and [Terms of Service](https://tashimotor.github.io/tasktwine/terms.html) for full details.
+You can revoke access at any time with `tasktwine auth logout --account <label>`, remove stored credentials with `tasktwine account remove <label> --purge-secrets`, or revoke TaskTwine under Google Account third-party connections. Read the [Privacy Policy](https://tasktwine.io/privacy.html) and [Terms of Service](https://tasktwine.io/terms.html) for full details.
 
 ## Troubleshooting
 
