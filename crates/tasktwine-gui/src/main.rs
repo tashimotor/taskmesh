@@ -3,6 +3,7 @@
 mod runtime;
 mod state;
 mod theme;
+mod views;
 mod workspace;
 
 use std::ffi::OsString;

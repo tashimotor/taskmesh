@@ -1,32 +1,45 @@
 //! Main GPUI workspace window shell, navigation sidebar, menus, and live refresh loop.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogButtonProps;
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::select::{SearchableVec, Select, SelectItem, SelectState};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, TitleBar,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, TitleBar, WindowExt as _,
 };
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, FocusHandle, InteractiveElement as _, IntoElement,
-    KeyBinding, Menu, MenuItem, MouseButton, OsAction, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, SystemMenuType, Task, Window,
-    WindowBounds, WindowOptions, div, prelude::FluentBuilder as _, px, size,
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem, MouseButton, OsAction,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, SystemMenuType, Task, Window, WindowBounds, WindowOptions, div,
+    prelude::FluentBuilder as _, px, size,
 };
 use tasktwine_core::config::{ConflictPolicy, SnoozeSyncMode, TokenStoreKind};
+use tasktwine_core::model::{SyncEvent, SyncReport, TriggerKind};
 use tasktwine_core::store::SyncRunRecord;
 use tasktwine_service::dashboard::{
     AppleAccountSnapshot, DashboardSnapshot, GUI_RECENT_RUNS_LIMIT, GoogleAccountSnapshot,
     LinkSnapshot, ServiceSnapshot, collect_snapshot_with_runs_limit, format_relative_time,
     refresh_live_state, should_show_apple_account,
 };
+use tasktwine_service::lock::is_sync_busy_error;
 use tasktwine_service::paths::AppPaths;
 use tasktwine_service::platform::{RemindersAccessState, SubtasksProbeState};
+use tasktwine_service::sync::{SyncRequest, run_sync};
+use tasktwine_service::tasks::{LinkTasksState, load_link_tasks};
 
 use crate::runtime::AppRuntime;
-use crate::state::{LinkTab, Route, WorkspaceState, default_route_for_snapshot};
+use crate::state::{
+    Route, SyncProgressState, TaskFilter, WorkspaceState, default_route_for_snapshot,
+};
 use crate::theme::{TaskTwinePalette, apply_theme};
+use crate::views::link_view::{apply_sync_event, render_link_workspace};
 
 const WINDOW_WIDTH: f32 = 1080.0;
 const WINDOW_HEIGHT: f32 = 720.0;
@@ -94,7 +107,7 @@ pub fn app_menus() -> Vec<Menu> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StatusTone {
+pub(crate) enum StatusTone {
     Ok,
     Accent,
     Warn,
@@ -103,7 +116,7 @@ enum StatusTone {
 }
 
 impl StatusTone {
-    fn fg(self, palette: TaskTwinePalette) -> gpui_kit::Hsla {
+    pub(crate) fn fg(self, palette: TaskTwinePalette) -> gpui_kit::Hsla {
         match self {
             Self::Ok => palette.status_ok_color(),
             Self::Accent => palette.status_accent_color(),
@@ -113,7 +126,7 @@ impl StatusTone {
         }
     }
 
-    fn bg(self, palette: TaskTwinePalette) -> gpui_kit::Hsla {
+    pub(crate) fn bg(self, palette: TaskTwinePalette) -> gpui_kit::Hsla {
         match self {
             Self::Ok => palette.status_ok_bg_color(),
             Self::Accent => palette.status_accent_bg_color(),
@@ -131,17 +144,51 @@ impl StatusTone {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MassDeleteTarget {
+    All,
+    Group(String),
+}
+
+#[derive(Debug, Clone)]
+struct MassDeleteTargetItem {
+    label: SharedString,
+    value: MassDeleteTarget,
+}
+
+impl SelectItem for MassDeleteTargetItem {
+    type Value = MassDeleteTarget;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.value
+    }
+}
+
 /// Root workspace view hosting the titlebar, sidebar, banner slots, routed content, and statusbar.
 pub struct WorkspaceView {
     pub state: WorkspaceState,
     pub runtime: AppRuntime,
     pub palette: TaskTwinePalette,
     pub focus_handle: FocusHandle,
+    pub task_search_input: Entity<InputState>,
+    mass_delete_target_select: Entity<SelectState<SearchableVec<MassDeleteTargetItem>>>,
+    pub collapsed_task_parents: HashSet<String>,
+    pub expanded_sync_runs: HashSet<String>,
+    pub last_dry_run_group_filter: Option<String>,
     initial_route_applied: bool,
     is_refreshing_live: bool,
     snapshot_generation: u64,
+    tasks_generation: u64,
     _appearance_subscription: Subscription,
+    _search_subscription: Subscription,
     _snapshot_task: Option<Task<()>>,
+    _tasks_task: Option<Task<()>>,
+    _sync_task: Option<Task<()>>,
+    _sync_events_task: Option<Task<()>>,
     _live_refresh_task: Task<()>,
 }
 
@@ -175,6 +222,24 @@ impl WorkspaceView {
         let appearance_subscription = cx.observe_window_appearance(window, |this, window, cx| {
             this.palette = apply_theme(window.appearance(), cx);
             cx.notify();
+        });
+
+        let task_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search tasks, notes, schedules…"));
+        let search_subscription = cx.subscribe(&task_search_input, |this, input, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.state.task_search = input.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+
+        let mass_delete_target_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(Vec::<MassDeleteTargetItem>::new()),
+                None,
+                window,
+                cx,
+            )
         });
 
         window.on_window_should_close(cx, |_window, _cx| true);
@@ -223,9 +288,21 @@ impl WorkspaceView {
                             return;
                         }
                         if let Some(snapshot) = next {
+                            let prev_run = view
+                                .state
+                                .snapshot
+                                .as_ref()
+                                .and_then(|s| s.last_run.as_ref())
+                                .map(|r| (r.id, r.finished_at));
+                            let next_run =
+                                snapshot.last_run.as_ref().map(|r| (r.id, r.finished_at));
+                            let prev_route = view.state.route.clone();
                             view.state.reconcile_route(&snapshot);
                             view.state.capabilities = snapshot.capabilities;
                             view.state.snapshot = Some(snapshot);
+                            if prev_run != next_run || prev_route != view.state.route {
+                                view.reload_active_link_tasks(cx);
+                            }
                             cx.notify();
                         }
                     })
@@ -241,15 +318,30 @@ impl WorkspaceView {
             runtime,
             palette,
             focus_handle,
+            task_search_input,
+            mass_delete_target_select,
+            collapsed_task_parents: HashSet::new(),
+            expanded_sync_runs: HashSet::new(),
+            last_dry_run_group_filter: None,
             initial_route_applied: false,
             is_refreshing_live: false,
             snapshot_generation: 0,
+            tasks_generation: 0,
             _appearance_subscription: appearance_subscription,
+            _search_subscription: search_subscription,
             _snapshot_task: None,
+            _tasks_task: None,
+            _sync_task: None,
+            _sync_events_task: None,
             _live_refresh_task: live_refresh_task,
         };
         view.request_full_refresh(cx);
         view
+    }
+
+    /// Returns the active monospace font family for consistent code and counter alignment.
+    pub(crate) fn mono_font(&self, cx: &mut Context<Self>) -> SharedString {
+        cx.theme().mono_font_family.clone()
     }
 
     /// Triggers one full `collect_snapshot_with_runs_limit` load off the UI thread.
@@ -283,6 +375,7 @@ impl WorkspaceView {
                     }
                     view.state.capabilities = snapshot.capabilities;
                     view.state.snapshot = Some(snapshot);
+                    view.reload_active_link_tasks(cx);
                 }
                 cx.notify();
             });
@@ -290,9 +383,446 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Reloads cached read-only tasks for the currently routed sync link without creating a DB.
+    pub fn reload_active_link_tasks(&mut self, cx: &mut Context<Self>) {
+        let Route::Link { group_id } = &self.state.route else {
+            return;
+        };
+        let group_id = group_id.clone();
+        self.tasks_generation = self.tasks_generation.wrapping_add(1);
+        let generation = self.tasks_generation;
+        let state_db_path = self.state.paths.state_db_path.clone();
+        let (rx, _handle) = self
+            .runtime
+            .spawn_blocking(move || load_link_tasks(&state_db_path, &group_id));
+
+        self._tasks_task = Some(cx.spawn(async move |this, cx| {
+            let result = rx.recv().await.ok();
+            let _ = this.update(cx, |view, cx| {
+                if view.tasks_generation != generation {
+                    return;
+                }
+                if let Some(tasks_state) = result {
+                    if let Some(selected_id) = view.state.selected_task_id.as_deref() {
+                        let still_exists = matches!(
+                            &tasks_state,
+                            LinkTasksState::Ready(snap)
+                                if snap.rows.iter().any(|row| row.task.id == selected_id)
+                        );
+                        if !still_exists {
+                            view.state.selected_task_id = None;
+                        }
+                    }
+                    view.state.link_tasks = Some(tasks_state);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Toggles collapse state for a parent task row in the unfiltered task tree.
+    pub fn toggle_task_parent_expanded(&mut self, task_id: String, cx: &mut Context<Self>) {
+        if !self.collapsed_task_parents.remove(&task_id) {
+            self.collapsed_task_parents.insert(task_id);
+        }
+        cx.notify();
+    }
+
+    /// Toggles warning/error detail expansion for a sync run history row.
+    pub fn toggle_sync_run_expanded(&mut self, run_key: String, cx: &mut Context<Self>) {
+        if !self.expanded_sync_runs.remove(&run_key) {
+            self.expanded_sync_runs.insert(run_key);
+        }
+        cx.notify();
+    }
+
+    /// Clears the search box and restores the `All` task status filter.
+    pub fn reset_task_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.task_filter = TaskFilter::All;
+        self.state.task_search.clear();
+        self.task_search_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Temporary stub invoked by the `Edit` action until the link editor dialog is connected.
+    pub fn open_edit_link_stub(
+        &mut self,
+        group_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.push_notification(
+            Notification::info(format!("Editing sync link '{group_id}' is not wired yet.")),
+            cx,
+        );
+    }
+
+    /// Launches a background sync (or read-only dry run) with live `SyncEvent` streaming.
+    pub fn trigger_sync(
+        &mut self,
+        request: SyncRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.sync_progress.is_some() {
+            window.push_notification(
+                Notification::warning("A synchronization is already running."),
+                cx,
+            );
+            return;
+        }
+
+        let scope = request.group_filter.as_deref().unwrap_or("all links");
+        let label = if request.dry_run {
+            format!("Dry run ({scope})…")
+        } else if request.full {
+            format!("Full sync ({scope})…")
+        } else if request.allow_mass_delete {
+            format!("Syncing ({scope}, mass delete allowed once)…")
+        } else {
+            format!("Syncing ({scope})…")
+        };
+
+        self.state.error_banner = None;
+        self.state.status_banner = None;
+        if request.dry_run {
+            self.state.last_dry_run_report = None;
+            self.last_dry_run_group_filter = request.group_filter.clone();
+        }
+        self.state.sync_progress = Some(SyncProgressState {
+            label,
+            group_filter: request.group_filter.clone(),
+            dry_run: request.dry_run,
+            full: request.full,
+            ..Default::default()
+        });
+
+        let (ui_event_tx, ui_event_rx) = async_channel::unbounded::<SyncEvent>();
+        let paths = self.state.paths.clone();
+        let req_for_task = request.clone();
+        let req_group_filter = request.group_filter.clone();
+        let req_dry_run = request.dry_run;
+
+        let (result_rx, handle) = self.runtime.spawn_future(async move {
+            let (event_tx, mut tokio_event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let forwarder = tokio::spawn(async move {
+                while let Some(event) = tokio_event_rx.recv().await {
+                    if ui_event_tx.send(event).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let result = run_sync(&paths, req_for_task, Some(event_tx)).await;
+            let _ = forwarder.await;
+            result
+        });
+        self.state.sync_handle = Some(handle);
+
+        self._sync_events_task = Some(cx.spawn(async move |this, cx| {
+            while let Ok(event) = ui_event_rx.recv().await {
+                let alive = this
+                    .update(cx, |view, cx| {
+                        if let Some(progress) = view.state.sync_progress.as_mut() {
+                            apply_sync_event(progress, &event);
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        }));
+
+        self._sync_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let outcome = result_rx.recv().await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.state.sync_progress = None;
+                view.state.sync_handle = None;
+                view._sync_events_task = None;
+
+                match outcome {
+                    Ok(Ok(report)) => {
+                        view.handle_sync_success(report, req_group_filter.clone(), window, cx);
+                    }
+                    Ok(Err(err)) => {
+                        if is_sync_busy_error(&err) {
+                            let msg =
+                                "Another sync is already running. Try again after it finishes.";
+                            view.state.status_banner = Some(msg.to_string());
+                            window.push_notification(Notification::warning(msg), cx);
+                        } else {
+                            let detail = err.to_string();
+                            view.state.error_banner = Some(detail.clone());
+                            window.push_notification(
+                                Notification::error(format!("Sync failed: {detail}")),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        let msg = if req_dry_run {
+                            "Dry run task terminated unexpectedly."
+                        } else {
+                            "Sync task terminated unexpectedly."
+                        };
+                        view.state.error_banner = Some(msg.to_string());
+                        window.push_notification(Notification::error(msg), cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+
+        cx.notify();
+    }
+
+    fn handle_sync_success(
+        &mut self,
+        report: SyncReport,
+        request_group_filter: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if report.dry_run {
+            self.last_dry_run_group_filter = request_group_filter;
+            let summary = format!(
+                "Dry run finished: {} created, {} updated, {} deleted.",
+                report.created, report.updated, report.deleted
+            );
+            let note = if report.deletes_blocked {
+                Notification::warning(format!(
+                    "{summary} Mass delete guard would block deletions."
+                ))
+            } else {
+                Notification::info(summary)
+            };
+            self.state.last_dry_run_report = Some(report);
+            window.push_notification(note, cx);
+            return;
+        }
+
+        self.state.last_dry_run_report = None;
+        self.last_dry_run_group_filter = None;
+
+        let blocked_groups: Vec<_> = report
+            .groups
+            .iter()
+            .filter(|group| group.deletes_blocked)
+            .collect();
+        if let Some(first_blocked) = blocked_groups.first() {
+            let mut warnings = first_blocked.warnings.clone();
+            if blocked_groups.len() > 1 {
+                let others = blocked_groups[1..]
+                    .iter()
+                    .map(|g| g.group_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                warnings.push(format!("Also blocked: {others}"));
+            }
+            self.state.blocked_group_id = Some(first_blocked.group_id.clone());
+            self.state.blocked_group_warnings = warnings;
+        } else if request_group_filter.is_none()
+            || request_group_filter.as_deref() == self.state.blocked_group_id.as_deref()
+        {
+            self.state.blocked_group_id = None;
+            self.state.blocked_group_warnings.clear();
+        }
+
+        let summary = format!(
+            "Sync complete: {} created, {} updated, {} deleted.",
+            report.created, report.updated, report.deleted
+        );
+        let note = if report.deletes_blocked {
+            Notification::warning(format!(
+                "{summary} Mass deletes were blocked pending confirmation."
+            ))
+        } else if !report.warnings.is_empty() {
+            Notification::warning(format!(
+                "{summary} ({} warning{})",
+                report.warnings.len(),
+                if report.warnings.len() == 1 { "" } else { "s" }
+            ))
+        } else {
+            Notification::success(summary)
+        };
+        window.push_notification(note, cx);
+
+        self.reload_active_link_tasks(cx);
+        self.request_full_refresh(cx);
+    }
+
+    /// Opens the confirmation dialog requiring explicit link selection before running a one-time
+    /// sync with `allow_mass_delete = true`.
+    pub fn open_mass_delete_confirm_dialog(
+        &mut self,
+        preselected_group: Option<String>,
+        warnings: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut items = vec![MassDeleteTargetItem {
+            label: "All sync links".into(),
+            value: MassDeleteTarget::All,
+        }];
+        let mut seen_groups = HashSet::new();
+        if let Some(snapshot) = &self.state.snapshot {
+            for link in &snapshot.links {
+                seen_groups.insert(link.id.clone());
+                items.push(MassDeleteTargetItem {
+                    label: SharedString::from(format!("Link: {}", link.id)),
+                    value: MassDeleteTarget::Group(link.id.clone()),
+                });
+            }
+        }
+        if let Some(ref group_id) = preselected_group
+            && !seen_groups.contains(group_id)
+        {
+            items.push(MassDeleteTargetItem {
+                label: SharedString::from(format!("Link: {group_id}")),
+                value: MassDeleteTarget::Group(group_id.clone()),
+            });
+        }
+
+        self.mass_delete_target_select.update(cx, |select, cx| {
+            select.set_items(SearchableVec::new(items), window, cx);
+            if let Some(group_id) = preselected_group.as_deref() {
+                select.set_selected_value(
+                    &MassDeleteTarget::Group(group_id.to_string()),
+                    window,
+                    cx,
+                );
+            } else {
+                select.set_selected_index(None, window, cx);
+            }
+        });
+
+        let view_weak = cx.entity().downgrade();
+        let select_entity = self.mass_delete_target_select.clone();
+        let select_for_confirm = self.mass_delete_target_select.clone();
+        let palette = self.palette;
+
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let body = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(palette.text_muted_color())
+                        .child(
+                            "Select the exact sync link (or All sync links) to allow large deletions for a single manual sync run.",
+                        ),
+                )
+                .when(!warnings.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .id("mass-delete-warnings-scroll")
+                            .w_full()
+                            .max_h(px(140.))
+                            .overflow_y_scroll()
+                            .p(px(10.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(palette.status_warn_color().opacity(0.35))
+                            .bg(palette.status_warn_bg_color())
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .children(warnings.iter().map(|warning| {
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(palette.text_color())
+                                    .child(format!("• {warning}"))
+                            })),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_color())
+                                .child("Target scope"),
+                        )
+                        .child(
+                            Select::new(&select_entity)
+                                .small()
+                                .placeholder("Choose a sync link or All sync links…"),
+                        ),
+                );
+
+            let confirm_view = view_weak.clone();
+            let confirm_select = select_for_confirm.clone();
+            dialog
+                .width(px(480.))
+                .overlay_closable(false)
+                .title("Allow mass delete once?")
+                .child(body)
+                .button_props(
+                    DialogButtonProps::default()
+                        .show_cancel(true)
+                        .cancel_text("Cancel")
+                        .ok_text("Allow mass delete once")
+                        .ok_variant(ButtonVariant::Danger)
+                        .on_ok(move |_, window, cx| {
+                            let selected = confirm_select.read(cx).selected_value().cloned();
+                            let Some(target) = selected else {
+                                window.push_notification(
+                                    Notification::warning(
+                                        "Select a sync link or All sync links before continuing.",
+                                    ),
+                                    cx,
+                                );
+                                return false;
+                            };
+                            let group_filter = match target {
+                                MassDeleteTarget::All => None,
+                                MassDeleteTarget::Group(id) => Some(id),
+                            };
+                            if let Some(view) = confirm_view.upgrade() {
+                                view.update(cx, |this, cx| {
+                                    this.trigger_sync(
+                                        SyncRequest {
+                                            full: false,
+                                            dry_run: false,
+                                            allow_mass_delete: true,
+                                            group_filter,
+                                            trigger: TriggerKind::Manual,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                            true
+                        }),
+                )
+        });
+    }
+
     fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
+        let link_changed = match (&self.state.route, &route) {
+            (Route::Link { group_id: old }, Route::Link { group_id: new }) => old != new,
+            (_, Route::Link { .. }) => true,
+            _ => false,
+        };
         self.state.route = route;
         self.state.status_banner = None;
+        if link_changed {
+            self.state.selected_task_id = None;
+            self.state.link_tasks = None;
+            self.reload_active_link_tasks(cx);
+        }
         cx.notify();
     }
 
@@ -824,11 +1354,13 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let palette = self.palette;
+        let sync_busy = self.state.sync_progress.is_some();
         let warnings_text = if run.warnings.is_empty() {
             "A recent background sync blocked mass deletions.".to_string()
         } else {
             run.warnings.join(" · ")
         };
+        let warnings_for_dialog = run.warnings.clone();
 
         div()
             .w_full()
@@ -887,10 +1419,18 @@ impl WorkspaceView {
                         Button::new("banner-preview-dry-run")
                             .outline()
                             .xsmall()
+                            .disabled(sync_busy)
                             .label("Preview dry run (all)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_pending_notice(
-                                    "Dry run preview will be triggered from the sync workflow.",
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trigger_sync(
+                                    SyncRequest {
+                                        full: false,
+                                        dry_run: true,
+                                        allow_mass_delete: false,
+                                        group_filter: None,
+                                        trigger: TriggerKind::Manual,
+                                    },
+                                    window,
                                     cx,
                                 );
                             })),
@@ -899,10 +1439,13 @@ impl WorkspaceView {
                         Button::new("banner-allow-mass-delete")
                             .warning()
                             .xsmall()
+                            .disabled(sync_busy)
                             .label("Allow mass delete once…")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_pending_notice(
-                                    "Mass delete confirmation dialog will be wired in the sync workflow.",
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_mass_delete_confirm_dialog(
+                                    None,
+                                    warnings_for_dialog.clone(),
+                                    window,
                                     cx,
                                 );
                             })),
@@ -912,7 +1455,7 @@ impl WorkspaceView {
 
     fn render_content(&self, cx: &mut Context<Self>) -> AnyElement {
         match &self.state.route {
-            Route::Link { group_id } => self.render_link_shell(group_id, cx).into_any_element(),
+            Route::Link { group_id } => render_link_workspace(self, group_id, cx),
             Route::GoogleAccount { account } => self
                 .render_google_account_placeholder(account, cx)
                 .into_any_element(),
@@ -922,239 +1465,6 @@ impl WorkspaceView {
             Route::Settings => self.render_settings_placeholder(cx).into_any_element(),
             Route::Onboarding => self.render_onboarding_placeholder(cx).into_any_element(),
         }
-    }
-
-    fn render_link_shell(&self, group_id: &str, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = self.palette;
-        let mono_font = cx.theme().mono_font_family.clone();
-        let snapshot = self.state.snapshot.as_ref();
-        let link = snapshot.and_then(|s| s.links.iter().find(|item| item.id == group_id));
-        let sync_busy = self.state.sync_progress.is_some();
-
-        let endpoints_label = link
-            .map(|l| l.endpoints.join(" ↔ "))
-            .unwrap_or_else(|| "No endpoints loaded".to_string());
-        let conflict_label = snapshot
-            .and_then(|s| s.sync_config.as_ref())
-            .map(|cfg| format!("conflict: {}", format_conflict_policy(cfg.conflict_policy)))
-            .unwrap_or_else(|| "conflict: —".to_string());
-        let snooze_label = snapshot
-            .and_then(|s| s.sync_config.as_ref())
-            .map(|cfg| format!("snooze: {}", format_snooze_sync_mode(cfg.snooze_sync_mode)))
-            .unwrap_or_else(|| "snooze: —".to_string());
-        let last_sync_label = match (snapshot, link.and_then(|l| l.last_successful_sync_at)) {
-            (Some(snap), Some(ts)) => format!("last: {}", format_relative_time(snap.now, ts)),
-            _ => "last: never".to_string(),
-        };
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .w_full()
-                    .px(px(0.))
-                    .pr(px(12.))
-                    .border_b_1()
-                    .border_color(palette.border_color())
-                    .bg(palette.surface_color())
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_stretch()
-                            .child(self.link_tab_button(
-                                "tab-link-tasks".into(),
-                                format!("{group_id} · Link"),
-                                self.state.link_tab == LinkTab::Tasks,
-                                cx.listener(|this, _, _, cx| {
-                                    this.state.link_tab = LinkTab::Tasks;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(self.link_tab_button(
-                                "tab-link-runs".into(),
-                                "Sync Runs (All)".to_string(),
-                                self.state.link_tab == LinkTab::SyncRuns,
-                                cx.listener(|this, _, _, cx| {
-                                    this.state.link_tab = LinkTab::SyncRuns;
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .py(px(5.))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                Button::new("link-action-edit")
-                                    .outline()
-                                    .xsmall()
-                                    .disabled(sync_busy)
-                                    .label("Edit")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_pending_notice(
-                                            "Edit Sync Link dialog is wired in the link management workflow.",
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new("link-action-dry-run")
-                                    .outline()
-                                    .xsmall()
-                                    .disabled(sync_busy)
-                                    .label("Dry run")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_pending_notice(
-                                            "Dry run execution is wired in the sync workflow.",
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new("link-action-full-sync")
-                                    .outline()
-                                    .xsmall()
-                                    .disabled(sync_busy)
-                                    .label("Full sync")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_pending_notice(
-                                            "Full sync execution is wired in the sync workflow.",
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new("link-action-sync-now")
-                                    .primary()
-                                    .xsmall()
-                                    .disabled(sync_busy)
-                                    .label(if sync_busy { "Syncing…" } else { "Sync now" })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_pending_notice(
-                                            "Manual sync execution is wired in the sync workflow.",
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .px(px(16.))
-                    .py(px(9.))
-                    .border_b_1()
-                    .border_color(palette.border_color())
-                    .bg(palette.surface_color().opacity(0.6))
-                    .font_family(mono_font.clone())
-                    .text_size(px(11.5))
-                    .text_color(palette.text_subtle_color())
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .text_color(palette.text_muted_color())
-                            .child(endpoints_label),
-                    )
-                    .child(conflict_label)
-                    .child(snooze_label)
-                    .child(last_sync_label),
-            )
-            .when_some(link.and_then(|l| l.warning.as_ref()), |this, warning| {
-                this.child(
-                    div()
-                        .w_full()
-                        .px(px(16.))
-                        .py(px(8.))
-                        .border_b_1()
-                        .border_color(palette.status_warn_color().opacity(0.3))
-                        .bg(palette.status_warn_bg_color())
-                        .text_size(px(12.))
-                        .text_color(palette.status_warn_color())
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            Icon::new(IconName::TriangleAlert)
-                                .size(px(13.))
-                                .text_color(palette.status_warn_color()),
-                        )
-                        .child(warning.clone()),
-                )
-            })
-            .child(match self.state.link_tab {
-                LinkTab::Tasks => self.render_placeholder_card(
-                    "Tasks",
-                    &format!("Cached read-only task view for '{group_id}'."),
-                    "Task filtering, subtask hierarchy, and the task inspector render here.",
-                ),
-                LinkTab::SyncRuns => {
-                    let count = snapshot.map(|s| s.recent_runs.len()).unwrap_or(0);
-                    self.render_placeholder_card(
-                        "Sync Runs (All)",
-                        &format!("{count} recent run(s) loaded from state.sqlite3."),
-                        "Global run history with expandable warnings and counters renders here.",
-                    )
-                }
-            })
-    }
-
-    fn link_tab_button(
-        &self,
-        id: SharedString,
-        label: String,
-        active: bool,
-        on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> impl IntoElement {
-        let palette = self.palette;
-        div()
-            .id(id)
-            .relative()
-            .px(px(14.))
-            .py(px(8.5))
-            .border_r_1()
-            .border_color(palette.border_color())
-            .when(active, |this| {
-                this.bg(palette.elevated_surface_color()).child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(2.))
-                        .bg(palette.text_color()),
-                )
-            })
-            .cursor_pointer()
-            .on_click(on_click)
-            .text_size(px(12.5))
-            .font_weight(if active {
-                gpui_kit::FontWeight::MEDIUM
-            } else {
-                gpui_kit::FontWeight::NORMAL
-            })
-            .text_color(if active {
-                palette.text_color()
-            } else {
-                palette.text_muted_color()
-            })
-            .child(label)
     }
 
     fn render_google_account_placeholder(
@@ -1436,6 +1746,12 @@ impl Render for WorkspaceView {
             .snapshot
             .as_ref()
             .and_then(|snap| snap.config_error.clone());
+        let state_db_error = self
+            .state
+            .snapshot
+            .as_ref()
+            .and_then(|snap| snap.state_db_error.clone());
+        let error_banner = self.state.error_banner.clone();
         let status_banner = self.state.status_banner.clone();
 
         div()
@@ -1451,9 +1767,20 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &Refresh, _, cx| {
                 this.request_full_refresh(cx);
             }))
-            .on_action(cx.listener(|this, _: &SyncNow, _, cx| {
-                this.show_pending_notice(
-                    "Manual sync execution is wired in the sync workflow.",
+            .on_action(cx.listener(|this, _: &SyncNow, window, cx| {
+                let group_filter = match &this.state.route {
+                    Route::Link { group_id } => Some(group_id.clone()),
+                    _ => None,
+                };
+                this.trigger_sync(
+                    SyncRequest {
+                        full: false,
+                        dry_run: false,
+                        allow_mass_delete: false,
+                        group_filter,
+                        trigger: TriggerKind::Manual,
+                    },
+                    window,
                     cx,
                 );
             }))
@@ -1516,6 +1843,72 @@ impl Render for WorkspaceView {
                                     )
                                 },
                             )
+                            .when_some(state_db_error, |this, err| {
+                                this.child(
+                                    div()
+                                        .w_full()
+                                        .px(px(16.))
+                                        .py(px(8.))
+                                        .border_b_1()
+                                        .border_color(palette.status_err_color().opacity(0.35))
+                                        .bg(palette.status_err_bg_color())
+                                        .text_size(px(12.))
+                                        .text_color(palette.status_err_color())
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            Icon::new(IconName::CircleAlert)
+                                                .size(px(13.))
+                                                .text_color(palette.status_err_color()),
+                                        )
+                                        .child(format!("State DB error: {err}")),
+                                )
+                            })
+                            .when_some(error_banner, |this, err| {
+                                this.child(
+                                    div()
+                                        .w_full()
+                                        .px(px(16.))
+                                        .py(px(8.))
+                                        .border_b_1()
+                                        .border_color(palette.status_err_color().opacity(0.35))
+                                        .bg(palette.status_err_bg_color())
+                                        .text_size(px(12.))
+                                        .text_color(palette.status_err_color())
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    Icon::new(IconName::CircleAlert)
+                                                        .size(px(13.))
+                                                        .text_color(palette.status_err_color()),
+                                                )
+                                                .child(err),
+                                        )
+                                        .child(
+                                            Button::new("dismiss-error-banner")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Dismiss")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state.error_banner = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                            })
                             .when_some(status_banner, |this, notice| {
                                 this.child(
                                     div()
@@ -1621,7 +2014,7 @@ fn status_bar_service_label(snapshot: &DashboardSnapshot) -> String {
     }
 }
 
-fn format_conflict_policy(policy: ConflictPolicy) -> &'static str {
+pub(crate) fn format_conflict_policy(policy: ConflictPolicy) -> &'static str {
     match policy {
         ConflictPolicy::NewestWins => "newest_wins",
         ConflictPolicy::GoogleWins => "google_wins",
@@ -1629,7 +2022,7 @@ fn format_conflict_policy(policy: ConflictPolicy) -> &'static str {
     }
 }
 
-fn format_snooze_sync_mode(mode: SnoozeSyncMode) -> &'static str {
+pub(crate) fn format_snooze_sync_mode(mode: SnoozeSyncMode) -> &'static str {
     match mode {
         SnoozeSyncMode::Reschedule => "reschedule",
         SnoozeSyncMode::LocalOnly => "local_only",
