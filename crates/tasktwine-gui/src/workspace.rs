@@ -23,7 +23,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _, px, size,
 };
 use tasktwine_core::config::{
-    ConflictPolicy, DEFAULT_GOOGLE_ACCOUNT, SnoozeSyncMode, SubtasksSqliteMode, TokenStoreKind,
+    AppConfig, ConflictPolicy, DEFAULT_GOOGLE_ACCOUNT, SnoozeSyncMode, SubtasksSqliteMode,
+    TokenStoreKind,
 };
 use tasktwine_core::model::{SyncEvent, SyncReport, TriggerKind};
 use tasktwine_core::store::SyncRunRecord;
@@ -32,20 +33,25 @@ use tasktwine_service::dashboard::{
     LinkSnapshot, ServiceSnapshot, collect_snapshot_with_runs_limit, format_relative_time,
     refresh_live_state, should_show_apple_account,
 };
+use tasktwine_service::doctor::{DoctorRuntimeContext, run_doctor};
 use tasktwine_service::lock::is_sync_busy_error;
 use tasktwine_service::manage::{
-    OAUTH_LOGIN_TIMEOUT, authorize_google_account, list_google_containers, load_or_init_empty,
-    logout_google_account, remove_google_account,
+    OAUTH_LOGIN_TIMEOUT, authorize_google_account, init_workspace, list_google_containers,
+    load_or_init_empty, logout_google_account, remove_google_account, save_settings,
 };
 use tasktwine_service::paths::AppPaths;
 use tasktwine_service::platform::{
     self, PermissionTarget, RemindersAccessState, SubtasksProbeState,
 };
-use tasktwine_service::service::service_start;
+use tasktwine_service::service::{
+    read_service_logs, service_install, service_start, service_status, service_stop,
+    service_uninstall,
+};
 use tasktwine_service::sync::{SyncRequest, run_sync};
 use tasktwine_service::tasks::{LinkTasksState, load_link_tasks};
 
 use crate::modals::add_account::{open_add_account_dialog, open_import_client_secret_dialog};
+use crate::modals::command_palette::open_command_palette;
 use crate::modals::link_editor::{open_add_link_dialog, open_edit_link_dialog};
 use crate::runtime::AppRuntime;
 use crate::state::{
@@ -57,8 +63,19 @@ use crate::views::account_view::{
     GoogleAccountDetails, RemoteListsState, load_google_account_details, render_apple_account_view,
     render_google_account_view,
 };
+use crate::views::doctor_view::{DoctorViewState, render_doctor_view};
 use crate::views::link_view::{
     apply_sync_event, render_dry_run_card, render_link_workspace, render_sync_progress_banner,
+};
+use crate::views::onboarding_view::{OnboardingSigningStatus, render_onboarding_view};
+use crate::views::service_view::{
+    ServiceControlAction, ServiceLogTab, ServiceLogsState, render_service_logs_view,
+};
+use crate::views::settings_view::{
+    ConflictPolicyOption, DeletePolicyOption, SettingsDraft, SnoozeSyncOption, SubtasksModeOption,
+    TokenStoreOption, conflict_policy_options, delete_policy_options,
+    parse_and_validate_settings_draft, render_settings_view, snooze_sync_options,
+    subtasks_mode_options, token_store_options,
 };
 
 const WINDOW_WIDTH: f32 = 1080.0;
@@ -195,6 +212,29 @@ pub struct WorkspaceView {
     pub palette: TaskTwinePalette,
     pub focus_handle: FocusHandle,
     pub task_search_input: Entity<InputState>,
+    pub command_palette_input: Entity<InputState>,
+    pub log_filter_input: Entity<InputState>,
+    pub log_filter: String,
+    pub service_log_tab: ServiceLogTab,
+    pub service_log_lines: usize,
+    pub service_logs_state: ServiceLogsState,
+    pub service_action_busy: bool,
+    pub doctor_state: DoctorViewState,
+    pub onboarding_step: usize,
+    pub onboarding_signing_status: Option<OnboardingSigningStatus>,
+    pub onboarding_initializing: bool,
+    pub settings_poll_input: Entity<InputState>,
+    pub settings_full_sync_input: Entity<InputState>,
+    pub settings_debounce_input: Entity<InputState>,
+    pub settings_max_deletes_input: Entity<InputState>,
+    pub settings_max_ratio_input: Entity<InputState>,
+    pub settings_conflict_select: Entity<SelectState<SearchableVec<ConflictPolicyOption>>>,
+    pub settings_delete_select: Entity<SelectState<SearchableVec<DeletePolicyOption>>>,
+    pub settings_snooze_select: Entity<SelectState<SearchableVec<SnoozeSyncOption>>>,
+    pub settings_token_store_select: Entity<SelectState<SearchableVec<TokenStoreOption>>>,
+    pub settings_subtasks_select: Entity<SelectState<SearchableVec<SubtasksModeOption>>>,
+    pub settings_validation_error: Option<String>,
+    pub settings_saving: bool,
     mass_delete_target_select: Entity<SelectState<SearchableVec<MassDeleteTargetItem>>>,
     pub collapsed_task_parents: HashSet<String>,
     pub expanded_sync_runs: HashSet<String>,
@@ -208,8 +248,12 @@ pub struct WorkspaceView {
     tasks_generation: u64,
     oauth_generation: u64,
     account_details_generation: u64,
+    doctor_generation: u64,
+    service_logs_generation: u64,
+    onboarding_signing_generation: u64,
     _appearance_subscription: Subscription,
     _search_subscription: Subscription,
+    _log_filter_subscription: Subscription,
     _snapshot_task: Option<Task<()>>,
     _tasks_task: Option<Task<()>>,
     _sync_task: Option<Task<()>>,
@@ -218,6 +262,11 @@ pub struct WorkspaceView {
     _oauth_url_task: Option<Task<()>>,
     _account_details_task: Option<Task<()>>,
     _service_action_task: Option<Task<()>>,
+    _doctor_task: Option<Task<()>>,
+    _service_logs_task: Option<Task<()>>,
+    _onboarding_signing_task: Option<Task<()>>,
+    _onboarding_init_task: Option<Task<()>>,
+    _settings_save_task: Option<Task<()>>,
     _live_refresh_task: Task<()>,
 }
 
@@ -260,6 +309,99 @@ impl WorkspaceView {
                 this.state.task_search = input.read(cx).value().to_string();
                 cx.notify();
             }
+        });
+
+        let command_palette_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Type a command, account, or link…"));
+        let log_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter log lines…"));
+        let log_filter_subscription = cx.subscribe(&log_filter_input, |this, input, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.log_filter = input.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+
+        let default_draft = SettingsDraft::default();
+        let initial_caps = platform::capabilities();
+        let settings_poll_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(default_draft.poll_interval_secs.clone())
+                .placeholder("180")
+        });
+        let settings_full_sync_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(default_draft.full_sync_interval_hours.clone())
+                .placeholder("6")
+        });
+        let settings_debounce_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(default_draft.debounce_ms.clone())
+                .placeholder("1500")
+        });
+        let settings_max_deletes_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(default_draft.max_deletes_per_cycle.clone())
+                .placeholder("20")
+        });
+        let settings_max_ratio_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(default_draft.max_delete_ratio.clone())
+                .placeholder("0.30")
+        });
+        let settings_conflict_select = cx.new(|cx| {
+            let mut state = SelectState::new(
+                SearchableVec::new(conflict_policy_options()),
+                None,
+                window,
+                cx,
+            );
+            state.set_selected_value(&default_draft.conflict_policy, window, cx);
+            state
+        });
+        let settings_delete_select = cx.new(|cx| {
+            let mut state = SelectState::new(
+                SearchableVec::new(delete_policy_options()),
+                None,
+                window,
+                cx,
+            );
+            state.set_selected_value(&default_draft.delete_policy, window, cx);
+            state
+        });
+        let settings_snooze_select = cx.new(|cx| {
+            let mut state =
+                SelectState::new(SearchableVec::new(snooze_sync_options()), None, window, cx);
+            state.set_selected_value(&default_draft.snooze_sync_mode, window, cx);
+            state
+        });
+        let settings_token_store_select = cx.new(|cx| {
+            let mut state = SelectState::new(
+                SearchableVec::new(token_store_options(
+                    initial_caps.supports_system_secret_store,
+                    initial_caps.system_secret_store_name,
+                )),
+                None,
+                window,
+                cx,
+            );
+            let default_store = if initial_caps.supports_system_secret_store {
+                default_draft.token_store
+            } else {
+                TokenStoreKind::File
+            };
+            state.set_selected_value(&default_store, window, cx);
+            state
+        });
+        let settings_subtasks_select = cx.new(|cx| {
+            let mut state = SelectState::new(
+                SearchableVec::new(subtasks_mode_options()),
+                None,
+                window,
+                cx,
+            );
+            state.set_selected_value(&default_draft.subtasks_sqlite, window, cx);
+            state
         });
 
         let mass_delete_target_select = cx.new(|cx| {
@@ -348,6 +490,29 @@ impl WorkspaceView {
             palette,
             focus_handle,
             task_search_input,
+            command_palette_input,
+            log_filter_input,
+            log_filter: String::new(),
+            service_log_tab: ServiceLogTab::AppLog,
+            service_log_lines: 100,
+            service_logs_state: ServiceLogsState::Idle,
+            service_action_busy: false,
+            doctor_state: DoctorViewState::Idle,
+            onboarding_step: 0,
+            onboarding_signing_status: None,
+            onboarding_initializing: false,
+            settings_poll_input,
+            settings_full_sync_input,
+            settings_debounce_input,
+            settings_max_deletes_input,
+            settings_max_ratio_input,
+            settings_conflict_select,
+            settings_delete_select,
+            settings_snooze_select,
+            settings_token_store_select,
+            settings_subtasks_select,
+            settings_validation_error: None,
+            settings_saving: false,
             mass_delete_target_select,
             collapsed_task_parents: HashSet::new(),
             expanded_sync_runs: HashSet::new(),
@@ -361,8 +526,12 @@ impl WorkspaceView {
             tasks_generation: 0,
             oauth_generation: 0,
             account_details_generation: 0,
+            doctor_generation: 0,
+            service_logs_generation: 0,
+            onboarding_signing_generation: 0,
             _appearance_subscription: appearance_subscription,
             _search_subscription: search_subscription,
+            _log_filter_subscription: log_filter_subscription,
             _snapshot_task: None,
             _tasks_task: None,
             _sync_task: None,
@@ -371,6 +540,11 @@ impl WorkspaceView {
             _oauth_url_task: None,
             _account_details_task: None,
             _service_action_task: None,
+            _doctor_task: None,
+            _service_logs_task: None,
+            _onboarding_signing_task: None,
+            _onboarding_init_task: None,
+            _settings_save_task: None,
             _live_refresh_task: live_refresh_task,
         };
         view.request_full_refresh(cx);
@@ -423,8 +597,22 @@ impl WorkspaceView {
                         .retain(|account, _| valid_accounts.contains(account.as_str()));
                     view.state.snapshot = Some(snapshot);
                     view.reload_active_link_tasks(cx);
-                    if let Route::GoogleAccount { account } = view.state.route.clone() {
-                        view.reload_google_account_details(account, cx);
+                    match view.state.route.clone() {
+                        Route::GoogleAccount { account } => {
+                            view.reload_google_account_details(account, cx);
+                        }
+                        Route::Onboarding
+                            if view.onboarding_signing_status.is_none()
+                                && view.state.capabilities.supports_code_signing_checks =>
+                        {
+                            view.load_onboarding_signing_status(cx);
+                        }
+                        Route::ServiceLogs
+                            if matches!(view.service_logs_state, ServiceLogsState::Idle) =>
+                        {
+                            view.reload_service_status_and_logs(cx);
+                        }
+                        _ => {}
                     }
                 }
                 cx.notify();
@@ -528,7 +716,484 @@ impl WorkspaceView {
 
     /// Navigates to `route`, loading route-specific metadata on demand.
     pub(crate) fn open_route(&mut self, route: Route, cx: &mut Context<Self>) {
-        self.navigate(route, cx);
+        self.navigate(route, None, cx);
+    }
+
+    /// Navigates to `route` with window access so persistent settings inputs can sync immediately.
+    pub(crate) fn open_route_with_window(
+        &mut self,
+        route: Route,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate(route, Some(window), cx);
+    }
+
+    /// Opens the `⌘K` command palette modal using the persistent workspace input state.
+    pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        open_command_palette(self, window, cx);
+    }
+
+    /// Executes the full structured `doctor` audit on the background Tokio runtime.
+    pub fn run_doctor_diagnostics(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.start_doctor_diagnostics(cx);
+    }
+
+    fn start_doctor_diagnostics(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.doctor_state, DoctorViewState::Running) {
+            return;
+        }
+        self.doctor_generation = self.doctor_generation.wrapping_add(1);
+        let generation = self.doctor_generation;
+        self.doctor_state = DoctorViewState::Running;
+        let paths = self.state.paths.clone();
+        let (rx, _handle) = self
+            .runtime
+            .spawn_future(async move { run_doctor(&paths, DoctorRuntimeContext::Gui).await });
+
+        self._doctor_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = rx.recv().await.ok();
+            let _ = this.update(cx, |view, cx| {
+                if view.doctor_generation != generation {
+                    return;
+                }
+                if let Some(report) = outcome {
+                    view.doctor_state = DoctorViewState::Ready(report);
+                } else {
+                    view.doctor_state = DoctorViewState::Idle;
+                    view.state.error_banner =
+                        Some("Diagnostics task terminated unexpectedly.".to_string());
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Loads background service status, resolved daemon binary path, and log tails locally.
+    pub fn reload_service_status_and_logs(&mut self, cx: &mut Context<Self>) {
+        self.service_logs_generation = self.service_logs_generation.wrapping_add(1);
+        let generation = self.service_logs_generation;
+        if !matches!(self.service_logs_state, ServiceLogsState::Ready { .. }) {
+            self.service_logs_state = ServiceLogsState::Loading;
+        }
+        let explicit_config = self.state.explicit_config.clone();
+        let log_dir = self.state.paths.log_dir.clone();
+        let max_lines = self.service_log_lines;
+        let supports_service = self.state.capabilities.supports_background_service;
+
+        let (rx, _handle) = self.runtime.spawn_blocking(move || {
+            let (status, status_error) = if supports_service {
+                match service_status(explicit_config.as_deref()) {
+                    Ok(info) => (Some(info), None),
+                    Err(err) => (None, Some(err.to_string())),
+                }
+            } else {
+                (None, None)
+            };
+            let daemon_binary = supports_service
+                .then(|| platform::resolve_daemon_binary(None).ok())
+                .flatten();
+            let logs = read_service_logs(&log_dir, max_lines);
+            (status, status_error, daemon_binary, logs)
+        });
+
+        self._service_logs_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = rx.recv().await.ok();
+            let _ = this.update(cx, |view, cx| {
+                if view.service_logs_generation != generation {
+                    return;
+                }
+                match outcome {
+                    Some((status, status_error, daemon_binary, Ok(logs))) => {
+                        view.service_logs_state = ServiceLogsState::Ready {
+                            status,
+                            status_error,
+                            daemon_binary,
+                            logs,
+                        };
+                    }
+                    Some((_, _, _, Err(err))) => {
+                        view.service_logs_state = ServiceLogsState::Error(err.to_string());
+                    }
+                    None => {
+                        view.service_logs_state = ServiceLogsState::Error(
+                            "Log reader task terminated unexpectedly.".to_string(),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Runs a platform-gated background service lifecycle command on the Tokio blocking pool.
+    pub fn perform_service_action(
+        &mut self,
+        action: ServiceControlAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.capabilities.supports_background_service {
+            window.push_notification(
+                Notification::warning("Background service management is not supported here."),
+                cx,
+            );
+            return;
+        }
+        if self.service_action_busy {
+            return;
+        }
+        self.service_action_busy = true;
+        cx.notify();
+
+        let explicit_config = self.state.explicit_config.clone();
+        let (rx, _handle) = self.runtime.spawn_blocking(move || match action {
+            ServiceControlAction::Install => service_install(explicit_config.as_deref(), None)
+                .map(|path| format!("Installed and started service ({}).", path.display())),
+            ServiceControlAction::Start => service_start(explicit_config.as_deref())
+                .map(|()| "Background service started.".to_string()),
+            ServiceControlAction::Restart => service_start(explicit_config.as_deref())
+                .map(|()| "Background service restarted.".to_string()),
+            ServiceControlAction::Stop => service_stop(explicit_config.as_deref())
+                .map(|()| "Background service stopped.".to_string()),
+            ServiceControlAction::Uninstall => service_uninstall(explicit_config.as_deref())
+                .map(|()| "Background service uninstalled.".to_string()),
+        });
+
+        self._service_action_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let outcome = rx.recv().await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.service_action_busy = false;
+                match outcome {
+                    Ok(Ok(message)) => {
+                        window.push_notification(Notification::success(message), cx);
+                        view.reload_service_status_and_logs(cx);
+                        view.request_full_refresh(cx);
+                    }
+                    Ok(Err(err)) => {
+                        window.push_notification(
+                            Notification::error(format!("Service action failed: {err}")),
+                            cx,
+                        );
+                    }
+                    Err(_) => {
+                        window.push_notification(
+                            Notification::error("Service action task terminated unexpectedly."),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Asks for confirmation before uninstalling the background service definition.
+    pub fn confirm_uninstall_service(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view_weak = cx.entity().downgrade();
+        let service_name = self.state.capabilities.service_manager_name;
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view_weak = view_weak.clone();
+            alert
+                .title(format!("Uninstall {service_name}?"))
+                .description(
+                    "The background service definition will be stopped and removed. Configuration and state files stay intact.",
+                )
+                .button_props(
+                    DialogButtonProps::default()
+                        .show_cancel(true)
+                        .cancel_text("Cancel")
+                        .ok_text("Uninstall")
+                        .ok_variant(ButtonVariant::Danger)
+                        .on_ok(move |_, window, cx| {
+                            if let Some(view) = view_weak.upgrade() {
+                                view.update(cx, |ws, cx| {
+                                    ws.perform_service_action(
+                                        ServiceControlAction::Uninstall,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                            true
+                        }),
+                )
+        });
+    }
+
+    /// Loads saved settings from `config.toml` into the persistent Settings form controls.
+    pub fn load_settings_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_validation_error = None;
+        if !self.state.paths.config_path.exists() {
+            cx.notify();
+            return;
+        }
+        let config = match AppConfig::load_from_path(&self.state.paths.config_path) {
+            Ok(config) => config,
+            Err(err) => {
+                self.settings_validation_error = Some(format!("config.toml is invalid: {err}"));
+                cx.notify();
+                return;
+            }
+        };
+        let draft = SettingsDraft::from_config(&config);
+        self.apply_settings_draft(&draft, window, cx);
+        cx.notify();
+    }
+
+    fn apply_settings_draft(
+        &mut self,
+        draft: &SettingsDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_poll_input.update(cx, |input, cx| {
+            input.set_value(draft.poll_interval_secs.clone(), window, cx);
+        });
+        self.settings_full_sync_input.update(cx, |input, cx| {
+            input.set_value(draft.full_sync_interval_hours.clone(), window, cx);
+        });
+        self.settings_debounce_input.update(cx, |input, cx| {
+            input.set_value(draft.debounce_ms.clone(), window, cx);
+        });
+        self.settings_max_deletes_input.update(cx, |input, cx| {
+            input.set_value(draft.max_deletes_per_cycle.clone(), window, cx);
+        });
+        self.settings_max_ratio_input.update(cx, |input, cx| {
+            input.set_value(draft.max_delete_ratio.clone(), window, cx);
+        });
+        self.settings_conflict_select.update(cx, |select, cx| {
+            select.set_selected_value(&draft.conflict_policy, window, cx);
+        });
+        self.settings_delete_select.update(cx, |select, cx| {
+            select.set_selected_value(&draft.delete_policy, window, cx);
+        });
+        self.settings_snooze_select.update(cx, |select, cx| {
+            select.set_selected_value(&draft.snooze_sync_mode, window, cx);
+        });
+        let token_store_value = if self.state.capabilities.supports_system_secret_store {
+            draft.token_store
+        } else {
+            TokenStoreKind::File
+        };
+        self.settings_token_store_select.update(cx, |select, cx| {
+            select.set_selected_value(&token_store_value, window, cx);
+        });
+        self.settings_subtasks_select.update(cx, |select, cx| {
+            select.set_selected_value(&draft.subtasks_sqlite, window, cx);
+        });
+    }
+
+    /// Validates all Settings inputs and saves valid changes atomically without overwriting corrupt configs.
+    pub fn save_settings_from_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.state.snapshot.as_ref() else {
+            return;
+        };
+        if !snapshot.config_exists || snapshot.config_error.is_some() {
+            window.push_notification(
+                Notification::warning(
+                    "Settings are read-only while config.toml is missing or invalid.",
+                ),
+                cx,
+            );
+            return;
+        }
+        if self.settings_saving {
+            return;
+        }
+
+        let draft = SettingsDraft {
+            poll_interval_secs: self.settings_poll_input.read(cx).value().to_string(),
+            full_sync_interval_hours: self.settings_full_sync_input.read(cx).value().to_string(),
+            debounce_ms: self.settings_debounce_input.read(cx).value().to_string(),
+            conflict_policy: self
+                .settings_conflict_select
+                .read(cx)
+                .selected_value()
+                .copied()
+                .unwrap_or_default(),
+            delete_policy: self
+                .settings_delete_select
+                .read(cx)
+                .selected_value()
+                .copied()
+                .unwrap_or_default(),
+            max_deletes_per_cycle: self.settings_max_deletes_input.read(cx).value().to_string(),
+            max_delete_ratio: self.settings_max_ratio_input.read(cx).value().to_string(),
+            snooze_sync_mode: self
+                .settings_snooze_select
+                .read(cx)
+                .selected_value()
+                .copied()
+                .unwrap_or_default(),
+            token_store: if self.state.capabilities.supports_system_secret_store {
+                self.settings_token_store_select
+                    .read(cx)
+                    .selected_value()
+                    .copied()
+                    .unwrap_or_else(platform::default_token_store_kind)
+            } else {
+                TokenStoreKind::File
+            },
+            subtasks_sqlite: self
+                .settings_subtasks_select
+                .read(cx)
+                .selected_value()
+                .copied()
+                .unwrap_or_default(),
+        };
+
+        let (sync, security, apple) = match parse_and_validate_settings_draft(&draft) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.settings_validation_error = Some(err.clone());
+                window.push_notification(Notification::error(err), cx);
+                cx.notify();
+                return;
+            }
+        };
+
+        self.settings_validation_error = None;
+        self.settings_saving = true;
+        let paths = self.state.paths.clone();
+        let apple_opt = self
+            .state
+            .capabilities
+            .supports_apple_reminders
+            .then_some(apple);
+        let (rx, _handle) = self
+            .runtime
+            .spawn_blocking(move || save_settings(&paths, sync, security, apple_opt));
+
+        self._settings_save_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let outcome = rx.recv().await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.settings_saving = false;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        view.notify_config_changed("Settings saved.", window, cx);
+                        view.request_full_refresh(cx);
+                    }
+                    Ok(Err(err)) => {
+                        let detail = err.to_string();
+                        view.settings_validation_error = Some(detail.clone());
+                        window.push_notification(
+                            Notification::error(format!("Failed to save settings: {detail}")),
+                            cx,
+                        );
+                    }
+                    Err(_) => {
+                        let detail = "Settings save task terminated unexpectedly.".to_string();
+                        view.settings_validation_error = Some(detail.clone());
+                        window.push_notification(Notification::error(detail), cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Loads code-signing metadata lazily for the Setup Wizard's first step.
+    pub fn load_onboarding_signing_status(&mut self, cx: &mut Context<Self>) {
+        if !self.state.capabilities.supports_code_signing_checks {
+            return;
+        }
+        self.onboarding_signing_generation = self.onboarding_signing_generation.wrapping_add(1);
+        let generation = self.onboarding_signing_generation;
+
+        let (rx, _handle) = self.runtime.spawn_blocking(|| {
+            let exe = std::env::current_exe().ok();
+            let gui_signing = exe
+                .as_deref()
+                .map(platform::inspect_binary_signing)
+                .unwrap_or(platform::BinarySigningInfo::Unknown(
+                    "executable path unavailable".to_string(),
+                ));
+            let bundle_path = exe
+                .as_deref()
+                .and_then(platform::enclosing_app_bundle)
+                .map(|p| p.display().to_string());
+            let daemon_bin = platform::resolve_daemon_binary(None).ok();
+            let daemon_found = daemon_bin.is_some();
+            let daemon_signing = daemon_bin.as_deref().map(platform::inspect_binary_signing);
+            OnboardingSigningStatus {
+                gui_signing,
+                daemon_signing,
+                daemon_found,
+                bundle_path,
+            }
+        });
+
+        self._onboarding_signing_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = rx.recv().await.ok();
+            let _ = this.update(cx, |view, cx| {
+                if view.onboarding_signing_generation != generation {
+                    return;
+                }
+                if let Some(status) = outcome {
+                    view.onboarding_signing_status = Some(status);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Creates initial `config.toml` and workspace directories from Step 1 of the Setup Wizard.
+    pub fn initialize_workspace_from_onboarding(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.onboarding_initializing {
+            return;
+        }
+        self.onboarding_initializing = true;
+        cx.notify();
+
+        let paths = self.state.paths.clone();
+        let (rx, _handle) = self.runtime.spawn_blocking(move || {
+            init_workspace(&paths, DEFAULT_GOOGLE_ACCOUNT, None, false, true)
+        });
+
+        self._onboarding_init_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let outcome = rx.recv().await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.onboarding_initializing = false;
+                match outcome {
+                    Ok(Ok(info)) => {
+                        let msg = if info.config_created {
+                            format!("Initialized workspace at {}.", info.config_path.display())
+                        } else {
+                            format!(
+                                "Workspace already exists at {}.",
+                                info.config_path.display()
+                            )
+                        };
+                        window.push_notification(Notification::success(msg), cx);
+                        view.load_settings_from_disk(window, cx);
+                        view.request_full_refresh(cx);
+                    }
+                    Ok(Err(err)) => {
+                        window.push_notification(
+                            Notification::error(format!("Failed to initialize workspace: {err}")),
+                            cx,
+                        );
+                    }
+                    Err(_) => {
+                        window.push_notification(
+                            Notification::error(
+                                "Workspace initialization task terminated unexpectedly.",
+                            ),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// Loads non-secret credential, token expiry, and endpoint metadata for `account`.
@@ -1117,40 +1782,7 @@ impl WorkspaceView {
 
     /// Restarts the installed background service on the Tokio runtime.
     pub fn restart_background_service(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let explicit_config = self.state.explicit_config.clone();
-        let (rx, _handle) = self
-            .runtime
-            .spawn_blocking(move || service_start(explicit_config.as_deref()));
-
-        self._service_action_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let outcome = rx.recv().await;
-            let _ = this.update_in(cx, |view, window, cx| {
-                match outcome {
-                    Ok(Ok(())) => {
-                        window.push_notification(
-                            Notification::success("Background service restarted."),
-                            cx,
-                        );
-                        view.request_full_refresh(cx);
-                    }
-                    Ok(Err(err)) => {
-                        window.push_notification(
-                            Notification::error(format!(
-                                "Failed to restart background service: {err}"
-                            )),
-                            cx,
-                        );
-                    }
-                    Err(_) => {
-                        window.push_notification(
-                            Notification::error("Service restart task terminated unexpectedly."),
-                            cx,
-                        );
-                    }
-                }
-                cx.notify();
-            });
-        }));
+        self.perform_service_action(ServiceControlAction::Restart, window, cx);
     }
 
     /// Shows a success notification and adds a `Restart service` action when the daemon is loaded.
@@ -1538,7 +2170,7 @@ impl WorkspaceView {
         });
     }
 
-    fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
+    fn navigate(&mut self, route: Route, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let link_changed = match (&self.state.route, &route) {
             (Route::Link { group_id: old }, Route::Link { group_id: new }) => old != new,
             (_, Route::Link { .. }) => true,
@@ -1548,6 +2180,15 @@ impl WorkspaceView {
             Route::GoogleAccount { account } => Some(account.clone()),
             _ => None,
         };
+        let enter_diagnostics = matches!(route, Route::Diagnostics)
+            && matches!(self.doctor_state, DoctorViewState::Idle);
+        let enter_service_logs = matches!(route, Route::ServiceLogs)
+            && matches!(self.service_logs_state, ServiceLogsState::Idle);
+        let enter_settings = matches!(route, Route::Settings);
+        let enter_onboarding = matches!(route, Route::Onboarding)
+            && self.onboarding_signing_status.is_none()
+            && self.state.capabilities.supports_code_signing_checks;
+
         self.state.route = route;
         self.state.status_banner = None;
         if link_changed {
@@ -1558,11 +2199,18 @@ impl WorkspaceView {
         if let Some(account) = account_to_load {
             self.reload_google_account_details(account, cx);
         }
-        cx.notify();
-    }
-
-    fn show_pending_notice(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
-        self.state.status_banner = Some(message.into());
+        if enter_diagnostics {
+            self.start_doctor_diagnostics(cx);
+        }
+        if enter_service_logs {
+            self.reload_service_status_and_logs(cx);
+        }
+        if enter_onboarding {
+            self.load_onboarding_signing_status(cx);
+        }
+        if enter_settings && let Some(window) = window {
+            self.load_settings_from_disk(window, cx);
+        }
         cx.notify();
     }
 
@@ -1639,8 +2287,8 @@ impl WorkspaceView {
                                 window.prevent_default();
                                 cx.stop_propagation();
                             })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.navigate(Route::ServiceLogs, cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.navigate(Route::ServiceLogs, Some(window), cx);
                             }))
                             .child(
                                 div()
@@ -1720,11 +2368,12 @@ impl WorkspaceView {
                         false,
                         active,
                         mono_font.clone(),
-                        cx.listener(move |this, _, _, cx| {
+                        cx.listener(move |this, _, window, cx| {
                             this.navigate(
                                 Route::GoogleAccount {
                                     account: target_account.clone(),
                                 },
+                                Some(window),
                                 cx,
                             );
                         }),
@@ -1746,8 +2395,8 @@ impl WorkspaceView {
                         false,
                         active,
                         mono_font.clone(),
-                        cx.listener(|this, _, _, cx| {
-                            this.navigate(Route::AppleAccount, cx);
+                        cx.listener(|this, _, window, cx| {
+                            this.navigate(Route::AppleAccount, Some(window), cx);
                         }),
                     )
                     .into_any_element(),
@@ -1793,11 +2442,12 @@ impl WorkspaceView {
                         has_warning,
                         active,
                         mono_font.clone(),
-                        cx.listener(move |this, _, _, cx| {
+                        cx.listener(move |this, _, window, cx| {
                             this.navigate(
                                 Route::Link {
                                     group_id: group_id.clone(),
                                 },
+                                Some(window),
                                 cx,
                             );
                         }),
@@ -1867,28 +2517,36 @@ impl WorkspaceView {
                         IconName::Info,
                         "Diagnostics",
                         self.state.route == Route::Diagnostics,
-                        cx.listener(|this, _, _, cx| this.navigate(Route::Diagnostics, cx)),
+                        cx.listener(|this, _, window, cx| {
+                            this.navigate(Route::Diagnostics, Some(window), cx);
+                        }),
                     ))
                     .child(self.sidebar_nav_item(
                         "sidebar-system-service".into(),
                         IconName::SquareTerminal,
                         "Service & Logs",
                         self.state.route == Route::ServiceLogs,
-                        cx.listener(|this, _, _, cx| this.navigate(Route::ServiceLogs, cx)),
+                        cx.listener(|this, _, window, cx| {
+                            this.navigate(Route::ServiceLogs, Some(window), cx);
+                        }),
                     ))
                     .child(self.sidebar_nav_item(
                         "sidebar-system-settings".into(),
                         IconName::Settings,
                         "Settings",
                         self.state.route == Route::Settings,
-                        cx.listener(|this, _, _, cx| this.navigate(Route::Settings, cx)),
+                        cx.listener(|this, _, window, cx| {
+                            this.navigate(Route::Settings, Some(window), cx);
+                        }),
                     ))
                     .child(self.sidebar_nav_item(
                         "sidebar-system-onboarding".into(),
                         IconName::BookOpen,
                         "Setup Wizard",
                         self.state.route == Route::Onboarding,
-                        cx.listener(|this, _, _, cx| this.navigate(Route::Onboarding, cx)),
+                        cx.listener(|this, _, window, cx| {
+                            this.navigate(Route::Onboarding, Some(window), cx);
+                        }),
                     )),
             )
     }
@@ -2193,107 +2851,11 @@ impl WorkspaceView {
             Route::Link { group_id } => render_link_workspace(self, group_id, cx),
             Route::GoogleAccount { account } => render_google_account_view(self, account, cx),
             Route::AppleAccount => render_apple_account_view(self, cx),
-            Route::Diagnostics => self.render_diagnostics_placeholder(cx).into_any_element(),
-            Route::ServiceLogs => self.render_service_logs_placeholder(cx).into_any_element(),
-            Route::Settings => self.render_settings_placeholder(cx).into_any_element(),
-            Route::Onboarding => self.render_onboarding_placeholder(cx).into_any_element(),
+            Route::Diagnostics => render_doctor_view(self, cx),
+            Route::ServiceLogs => render_service_logs_view(self, cx),
+            Route::Settings => render_settings_view(self, cx),
+            Route::Onboarding => render_onboarding_view(self, cx),
         }
-    }
-
-    fn render_diagnostics_placeholder(&self, _cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_placeholder_card(
-            "Diagnostics",
-            "Local config, state database, signing, token store, and provider checks.",
-            "Structured doctor audit results and remediation actions render here.",
-        )
-    }
-
-    fn render_service_logs_placeholder(&self, _cx: &mut Context<Self>) -> impl IntoElement {
-        let service_name = self.state.capabilities.service_manager_name;
-        let detail = self
-            .state
-            .snapshot
-            .as_ref()
-            .map(|s| format!("{service_name}: {}", status_bar_service_label(s)))
-            .unwrap_or_else(|| format!("{service_name}: loading…"));
-        self.render_placeholder_card(
-            "Service & Logs",
-            &detail,
-            "Background service controls and filtered log tail viewer render here.",
-        )
-    }
-
-    fn render_settings_placeholder(&self, _cx: &mut Context<Self>) -> impl IntoElement {
-        let detail = self
-            .state
-            .snapshot
-            .as_ref()
-            .map(|s| {
-                if let Some(err) = &s.config_error {
-                    format!("Config error: {err}")
-                } else {
-                    format!("Config path: {}", s.config_path.display())
-                }
-            })
-            .unwrap_or_else(|| format!("Config path: {}", self.state.paths.config_path.display()));
-        self.render_placeholder_card(
-            "Settings",
-            &detail,
-            "Structured config.toml editor for sync, security, and provider settings renders here.",
-        )
-    }
-
-    fn render_onboarding_placeholder(&self, _cx: &mut Context<Self>) -> impl IntoElement {
-        let detail = if self
-            .state
-            .snapshot
-            .as_ref()
-            .is_some_and(|s| !s.config_exists)
-        {
-            "No config.toml found yet. Ready to guide initial setup."
-        } else {
-            "Walk through account setup, sync link creation, and background service installation."
-        };
-        self.render_placeholder_card(
-            "Setup Wizard",
-            detail,
-            "Guided onboarding steps render here.",
-        )
-    }
-
-    fn render_placeholder_card(&self, title: &str, summary: &str, hint: &str) -> gpui_kit::Div {
-        let palette = self.palette;
-        div().flex_1().p(px(24.)).child(
-            div()
-                .max_w(px(620.))
-                .p(px(20.))
-                .rounded(px(10.))
-                .border_1()
-                .border_color(palette.border_color())
-                .bg(palette.surface_color().opacity(0.45))
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(px(15.))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(palette.text_color())
-                        .child(title.to_string()),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(palette.text_muted_color())
-                        .child(summary.to_string()),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(palette.text_subtle_color())
-                        .child(hint.to_string()),
-                ),
-        )
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2405,11 +2967,8 @@ impl WorkspaceView {
                             .text_color(palette.text_muted_color())
                             .text_size(px(10.5))
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_pending_notice(
-                                    "Command palette (⌘K) is available in the command workflow.",
-                                    cx,
-                                );
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_command_palette(window, cx);
                             }))
                             .child("⌘K"),
                     ),
@@ -2480,14 +3039,11 @@ impl Render for WorkspaceView {
                     cx,
                 );
             }))
-            .on_action(cx.listener(|this, _: &OpenCommandPalette, _, cx| {
-                this.show_pending_notice(
-                    "Command palette (⌘K) is available in the command workflow.",
-                    cx,
-                );
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                this.open_command_palette(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
-                this.navigate(Route::Settings, cx);
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.navigate(Route::Settings, Some(window), cx);
             }))
             .size_full()
             .flex()

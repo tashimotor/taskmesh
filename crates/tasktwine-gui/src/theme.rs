@@ -191,7 +191,6 @@ impl TaskTwinePalette {
         Self::color(self.dot_inactive)
     }
 
-    #[allow(dead_code)]
     pub fn code_bg_color(self) -> Hsla {
         Self::color(self.code_bg)
     }

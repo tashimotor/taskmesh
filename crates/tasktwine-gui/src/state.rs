@@ -50,7 +50,6 @@ pub enum LinkTab {
 
 /// Status filter applied to cached tasks in a sync link view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)]
 pub enum TaskFilter {
     #[default]
     All,
@@ -61,7 +60,6 @@ pub enum TaskFilter {
 
 /// Live progress counters tracked while a manual sync runs from the GUI.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[allow(dead_code)]
 pub struct SyncProgressState {
     pub label: String,
     pub group_filter: Option<String>,
@@ -80,11 +78,11 @@ pub struct SyncProgressState {
 
 /// Pending Google OAuth browser authorization wait state.
 #[derive(Clone)]
-#[allow(dead_code)]
 pub struct OAuthPendingState {
     pub account: String,
     pub authorization_url: Option<String>,
     pub started_at: DateTime<Utc>,
+    #[allow(dead_code)]
     pub handle: CancellableHandle,
 }
 
@@ -102,7 +100,6 @@ impl fmt::Debug for OAuthPendingState {
 }
 
 /// Mutable state backing the main workspace window.
-#[allow(dead_code)]
 pub struct WorkspaceState {
     pub paths: AppPaths,
     pub explicit_config: Option<PathBuf>,
@@ -189,7 +186,6 @@ pub fn default_route_for_snapshot(snapshot: &DashboardSnapshot) -> Route {
 ///
 /// When a non-empty search query matches a subtask, its ancestor chain is included so the row
 /// keeps its tree context without pulling unmatched parents into empty-query status views.
-#[allow(dead_code)]
 pub fn filter_task_rows<'a>(
     rows: &'a [TaskRowView],
     filter: TaskFilter,
@@ -233,7 +229,6 @@ pub fn filter_task_rows<'a>(
         .collect()
 }
 
-#[allow(dead_code)]
 fn matches_task_filter(row: &TaskRowView, filter: TaskFilter) -> bool {
     match filter {
         TaskFilter::All => true,
@@ -243,7 +238,6 @@ fn matches_task_filter(row: &TaskRowView, filter: TaskFilter) -> bool {
     }
 }
 
-#[allow(dead_code)]
 fn matches_task_query(row: &TaskRowView, needle: &str) -> bool {
     row.task.title.to_lowercase().contains(needle)
         || row

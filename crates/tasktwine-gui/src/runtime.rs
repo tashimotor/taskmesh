@@ -48,7 +48,6 @@ impl AppRuntime {
 
     /// Spawns an async future onto the shared Tokio runtime and returns its result receiver
     /// alongside a cancellation handle.
-    #[allow(dead_code)]
     pub fn spawn_future<F, T>(&self, future: F) -> (async_channel::Receiver<T>, CancellableHandle)
     where
         F: Future<Output = T> + Send + 'static,
