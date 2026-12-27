@@ -3,19 +3,19 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Privacy Policy | TaskMesh</title>
-  <meta name="description" content="Privacy Policy for TaskMesh, a local macOS tool that synchronizes Google Tasks with Apple Reminders.">
+  <title>Privacy Policy | TaskTwine</title>
+  <meta name="description" content="Privacy Policy for TaskTwine, a local macOS tool that synchronizes Google Tasks with Apple Reminders.">
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
   <header class="site-header">
     <div class="header-inner">
-      <a class="brand" href="./">TaskMesh</a>
+      <a class="brand" href="./">TaskTwine</a>
       <nav class="site-nav" aria-label="Primary">
         <a href="./">Home</a>
         <a href="./privacy.html" aria-current="page">Privacy Policy</a>
         <a href="./terms.html">Terms of Service</a>
-        <a href="https://github.com/tashimotor/taskmesh">GitHub</a>
+        <a href="https://github.com/tashimotor/tasktwine">GitHub</a>
       </nav>
     </div>
   </header>
@@ -23,65 +23,65 @@
   <main class="page-main">
     <div class="doc-header">
       <h1>Privacy policy</h1>
-      <p class="doc-meta">Effective date: December 25, 2026</p>
+      <p class="doc-meta">Effective date: December 27, 2026</p>
     </div>
 
     <p>
-      TaskMesh runs locally on your Mac as a command-line tool and optional LaunchAgent daemon. The developer operates no backend servers, collects no analytics or telemetry, and shares no user data with third parties.
+      TaskTwine runs locally on your Mac as a command-line tool and optional LaunchAgent daemon. The developer operates no backend servers, collects no analytics or telemetry, and shares no user data with third parties.
     </p>
 
     <section aria-labelledby="google-data-heading">
       <h2 id="google-data-heading">Google Tasks data access</h2>
       <p>
-        TaskMesh requests the Google OAuth 2.0 scope <code>https://www.googleapis.com/auth/tasks</code> via Authorization Code Flow with PKCE (<code>S256</code>) against <code>https://accounts.google.com/o/oauth2/v2/auth</code> and <code>https://oauth2.googleapis.com/token</code>. It communicates directly from your Mac with the configured Google Tasks MCP endpoint (by default <code>https://tasksmcp.googleapis.com/mcp/v1</code>).
+        TaskTwine requests the Google OAuth 2.0 scope <code>https://www.googleapis.com/auth/tasks</code> via Authorization Code Flow with PKCE (<code>S256</code>) against <code>https://accounts.google.com/o/oauth2/v2/auth</code> and <code>https://oauth2.googleapis.com/token</code>. It communicates directly from your Mac with the configured Google Tasks MCP endpoint (by default <code>https://tasksmcp.googleapis.com/mcp/v1</code>).
       </p>
       <p>
-        TaskMesh treats Google task lists and <code>parentTaskId</code> parent-child links as read-only, reads and writes <code>deadlineDate</code> for non-recurring tasks, and reads and updates task titles, notes, completion status, due schedules, recurrence rules, and starred state solely to synchronize them with the lists configured in your <code>config.toml</code>. TaskMesh does not sell Google user data, display advertisements, train models, or transmit Google user data to external servers outside the configured Google Tasks endpoint. Its use and handling of Google API data complies with the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements.
+        TaskTwine treats Google task lists and <code>parentTaskId</code> parent-child links as read-only, reads and writes <code>deadlineDate</code> for non-recurring tasks, and reads and updates task titles, notes, completion status, due schedules, recurrence rules, and starred state solely to synchronize them with the lists configured in your <code>config.toml</code>. TaskTwine does not sell Google user data, display advertisements, train models, or transmit Google user data to external servers outside the configured Google Tasks endpoint. Its use and handling of Google API data complies with the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements.
       </p>
     </section>
 
     <section aria-labelledby="apple-data-heading">
       <h2 id="apple-data-heading">Apple Reminders access</h2>
       <p>
-        On macOS, TaskMesh reads and updates your local Apple Reminders lists through EventKit after you grant system permission. When <code>providers.apple.subtasks_sqlite</code> is set to <code>auto</code> (the default) or <code>required</code>, TaskMesh can also open Apple Reminders CoreData files matching <code>Data-*.sqlite</code> under <code>~/Library/Group Containers/group.com.apple.reminders/Container_v1/Stores</code> in read-only mode to read subtask parent links. Setting <code>subtasks_sqlite = "off"</code> disables that SQLite read.
+        On macOS, TaskTwine reads and updates your local Apple Reminders lists through EventKit after you grant system permission. When <code>providers.apple.subtasks_sqlite</code> is set to <code>auto</code> (the default) or <code>required</code>, TaskTwine can also open Apple Reminders CoreData files matching <code>Data-*.sqlite</code> under <code>~/Library/Group Containers/group.com.apple.reminders/Container_v1/Stores</code> in read-only mode to read subtask parent links. Setting <code>subtasks_sqlite = "off"</code> disables that SQLite read.
       </p>
     </section>
 
     <section aria-labelledby="local-storage-heading">
       <h2 id="local-storage-heading">Local storage and logs</h2>
       <ul>
-        <li><strong>OAuth credentials and tokens</strong>: TaskMesh stores credentials and tokens per Google account profile in the macOS Keychain under service <code>io.github.tashimotor.taskmesh</code>, or in <code>0600</code> files under <code>~/Library/Application Support/taskmesh/secrets</code> on macOS when <code>security.token_store = "file"</code>.</li>
-        <li><strong>Synchronization state</strong>: TaskMesh writes task snapshots, canonical task records, provider bindings, and sync run summaries to a local SQLite database at <code>~/Library/Application Support/taskmesh/state.sqlite3</code> on macOS (or <code>&lt;data_local_dir&gt;/taskmesh/state.sqlite3</code> on other platforms).</li>
-        <li><strong>Configuration and logs</strong>: TaskMesh resolves <code>config.toml</code> in this order: <code>--config</code>, <code>TASKMESH_CONFIG</code>, <code>~/.config/taskmesh/config.toml</code> if that file exists, and the platform app support directory (<code>~/Library/Application Support/taskmesh/config.toml</code> on macOS, or <code>&lt;config_dir&gt;/taskmesh/config.toml</code> on other platforms). Daemon logs write locally to <code>~/Library/Logs/taskmesh</code> on macOS (or <code>&lt;data_local_dir&gt;/taskmesh/logs</code> on other platforms), and TaskMesh redacts OAuth access tokens, refresh tokens, authorization codes, and client secrets from <code>Debug</code> output and logs.</li>
+        <li><strong>OAuth credentials and tokens</strong>: TaskTwine stores credentials and tokens per Google account profile in the macOS Keychain under service <code>io.github.tashimotor.tasktwine</code>, or in <code>0600</code> files under <code>~/Library/Application Support/tasktwine/secrets</code> on macOS when <code>security.token_store = "file"</code>.</li>
+        <li><strong>Synchronization state</strong>: TaskTwine writes task snapshots, canonical task records, provider bindings, and sync run summaries to a local SQLite database at <code>~/Library/Application Support/tasktwine/state.sqlite3</code> on macOS (or <code>&lt;data_local_dir&gt;/tasktwine/state.sqlite3</code> on other platforms).</li>
+        <li><strong>Configuration and logs</strong>: TaskTwine resolves <code>config.toml</code> in this order: <code>--config</code>, <code>TASKTWINE_CONFIG</code>, <code>~/.config/tasktwine/config.toml</code> if that file exists, and the platform app support directory (<code>~/Library/Application Support/tasktwine/config.toml</code> on macOS, or <code>&lt;config_dir&gt;/tasktwine/config.toml</code> on other platforms). Daemon logs write locally to <code>~/Library/Logs/tasktwine</code> on macOS (or <code>&lt;data_local_dir&gt;/tasktwine/logs</code> on other platforms), and TaskTwine redacts OAuth access tokens, refresh tokens, authorization codes, and client secrets from <code>Debug</code> output and logs.</li>
       </ul>
     </section>
 
     <section aria-labelledby="revocation-heading">
       <h2 id="revocation-heading">Revoking access and deleting data</h2>
       <ul>
-        <li>Run <code>taskmesh auth logout</code> (or <code>taskmesh auth logout --account &lt;account&gt;</code> for a named profile) to delete only the stored OAuth token (<code>google_oauth_token:&lt;account&gt;</code>). Imported OAuth client credentials (<code>google_oauth_client:&lt;account&gt;</code>) remain stored.</li>
-        <li>Remove both <code>google_oauth_token:&lt;account&gt;</code> and <code>google_oauth_client:&lt;account&gt;</code> from macOS Keychain under service <code>io.github.tashimotor.taskmesh</code> in Keychain Access, or run <code>security delete-generic-password -s io.github.tashimotor.taskmesh -a &lt;entry&gt;</code> for each entry name.</li>
-        <li>Visit Google Account <a href="https://myaccount.google.com/connections">Third-party connections</a> to revoke TaskMesh access in your Google Account.</li>
+        <li>Run <code>tasktwine auth logout</code> (or <code>tasktwine auth logout --account &lt;account&gt;</code> for a named profile) to delete only the stored OAuth token (<code>google_oauth_token:&lt;account&gt;</code>). Imported OAuth client credentials (<code>google_oauth_client:&lt;account&gt;</code>) remain stored.</li>
+        <li>Remove both <code>google_oauth_token:&lt;account&gt;</code> and <code>google_oauth_client:&lt;account&gt;</code> from macOS Keychain under service <code>io.github.tashimotor.tasktwine</code> in Keychain Access, or run <code>security delete-generic-password -s io.github.tashimotor.tasktwine -a &lt;entry&gt;</code> for each entry name.</li>
+        <li>Visit Google Account <a href="https://myaccount.google.com/connections">Third-party connections</a> to revoke TaskTwine access in your Google Account.</li>
         <li>Revoke Apple Reminders access in macOS System Settings under Privacy &amp; Security &gt; Reminders.</li>
-        <li>Delete <code>state.sqlite3</code>, <code>config.toml</code>, the log directory, and (when using file token storage) the <code>secrets/</code> directory to remove local TaskMesh files from your Mac.</li>
+        <li>Delete <code>state.sqlite3</code>, <code>config.toml</code>, the log directory, and (when using file token storage) the <code>secrets/</code> directory to remove local TaskTwine files from your Mac.</li>
       </ul>
     </section>
 
     <section aria-labelledby="contact-heading">
       <h2 id="contact-heading">Changes and contact</h2>
       <p>
-        Updates to this policy appear on this page and in the GitHub repository with an updated effective date. Questions or privacy reports can be submitted through <a href="https://github.com/tashimotor/taskmesh/issues">GitHub Issues</a>.
+        Updates to this policy appear on this page and in the GitHub repository with an updated effective date. Questions or privacy reports can be submitted through <a href="https://github.com/tashimotor/tasktwine/issues">GitHub Issues</a>.
       </p>
     </section>
   </main>
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <span>TaskMesh is dual-licensed under MIT OR Apache-2.0.</span>
+      <span>TaskTwine is dual-licensed under MIT OR Apache-2.0.</span>
       <div class="footer-links">
         <a href="./">Home</a>
         <a href="./terms.html">Terms of Service</a>
-        <a href="https://github.com/tashimotor/taskmesh">GitHub</a>
+        <a href="https://github.com/tashimotor/tasktwine">GitHub</a>
       </div>
     </div>
   </footer>

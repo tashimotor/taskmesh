@@ -1,4 +1,4 @@
-# Contributing to TaskMesh
+# Contributing to TaskTwine
 
 Direct pushes to `main` are disabled. Every change enters through a Pull Request linked to an approved Issue.
 
@@ -19,7 +19,7 @@ cargo test --workspace
 On Linux, verify the cross-platform crates:
 
 ```bash
-cargo test -p taskmesh-core -p taskmesh-provider-google
+cargo test -p tasktwine-core -p tasktwine-provider-google
 ```
 
 Automated tests must pass without interactive TTY prompts, browser OAuth flows, macOS Reminders TCC dialogs, or live Google or Apple API mutations.

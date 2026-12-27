@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Report security issues privately through GitHub Private Vulnerability Reporting on the `tashimotor/taskmesh` repository (Security tab, Report a vulnerability). Public Issues and Pull Requests must not contain vulnerability details, exploits, or unpatched findings.
+Report security issues privately through GitHub Private Vulnerability Reporting on the `tashimotor/tasktwine` repository (Security tab, Report a vulnerability). Public Issues and Pull Requests must not contain vulnerability details, exploits, or unpatched findings.
 
 Include the affected component, reproduction steps, and impact. Redact OAuth tokens, client secrets, authorization codes, and personal task data from any logs or attachments.
 
