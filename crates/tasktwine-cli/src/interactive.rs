@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::SecondsFormat;
-use directories::BaseDirs;
 use inquire::ui::RenderConfig;
 use inquire::validator::Validation;
 use inquire::{Confirm, InquireError, Select, Text};
@@ -19,10 +18,13 @@ use tasktwine_core::error::{Result, TaskTwineError};
 use tasktwine_core::model::RemoteList;
 use tasktwine_core::provider::{ProviderKind, TaskProvider};
 use tasktwine_core::store::StateStore;
-use tasktwine_provider_apple::AppleRemindersProvider;
 use tasktwine_provider_google::{DEFAULT_OAUTH_SCOPE, TokenManager, load_client_secret_file};
+use tasktwine_service::manage::{self, OAUTH_LOGIN_TIMEOUT};
+use tasktwine_service::paths::AppPaths;
+use tasktwine_service::platform::{self, PermissionTarget};
+use tasktwine_service::{daemon, dashboard, service};
 
-use crate::{AppPaths, OAUTH_LOGIN_TIMEOUT, ServiceCommand, daemon, dashboard, manage, onboarding};
+use crate::{ServiceCommand, onboarding};
 
 const HELP_SELECT: &str = "Up/Down move, Enter select, Esc back, Ctrl-C exit";
 const HELP_TEXT: &str = "Enter submit, Esc back, Ctrl-C exit";
@@ -441,7 +443,7 @@ async fn run_add_google_account(
         PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
     };
 
-    let token_store = crate::select_token_store(config.security.token_store, &paths.data_dir)?;
+    let token_store = manage::select_token_store(config.security.token_store, &paths.data_dir)?;
     let (creds, pending_save_slot) = match choose_google_credentials(token_store.as_ref(), &label)?
     {
         PromptOutcome::Value(selection) => selection,
@@ -642,7 +644,6 @@ fn prompt_new_google_secret(
 }
 
 fn prompt_client_secret_file() -> Result<PromptOutcome<(PathBuf, OAuthClientCredentials)>> {
-    let home = BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
     loop {
         let prompt =
             Text::new("Path to Google OAuth client_secret.json (drag-and-drop supported):")
@@ -652,7 +653,7 @@ fn prompt_client_secret_file() -> Result<PromptOutcome<(PathBuf, OAuthClientCred
             PromptOutcome::Back => return Ok(PromptOutcome::Back),
             PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
         };
-        let path = manage::sanitize_input_path(&raw, home.as_deref());
+        let path = manage::resolve_secret_input_path(Path::new(&raw));
         if path.as_os_str().is_empty() {
             eprintln!("error: path must not be empty");
             continue;
@@ -698,9 +699,9 @@ async fn run_manage_accounts(paths: &AppPaths) -> Result<PromptOutcome<bool>> {
             ));
         }
 
-        let show_apple = crate::dashboard::should_show_apple_account(
+        let show_apple = dashboard::should_show_apple_account(
             config.uses_provider(ProviderKind::Apple),
-            tasktwine_provider_apple::reminders_authorization_status(),
+            platform::reminders_access_state(),
         );
         if show_apple {
             options.push(MenuOption::new(
@@ -770,7 +771,7 @@ async fn run_manage_google_account(
             }
             GoogleAccountAction::ShowLists => {
                 let token_store =
-                    crate::select_token_store(config.security.token_store, &paths.data_dir)?;
+                    manage::select_token_store(config.security.token_store, &paths.data_dir)?;
                 match daemon::build_google_provider(config, label, token_store) {
                     Ok(provider) => match provider.list_containers().await {
                         Ok(lists) => {
@@ -784,7 +785,7 @@ async fn run_manage_google_account(
             }
             GoogleAccountAction::UpdateClientSecret => {
                 let token_store =
-                    crate::select_token_store(config.security.token_store, &paths.data_dir)?;
+                    manage::select_token_store(config.security.token_store, &paths.data_dir)?;
                 let (secret_path, _) = match prompt_client_secret_file()? {
                     PromptOutcome::Value(pair) => pair,
                     PromptOutcome::Back => continue,
@@ -867,7 +868,7 @@ async fn run_manage_google_account(
                     false,
                 )? {
                     PromptOutcome::Value(true) => {
-                        let token_store = crate::select_token_store(
+                        let token_store = manage::select_token_store(
                             config.security.token_store,
                             &paths.data_dir,
                         )?;
@@ -916,7 +917,7 @@ async fn run_manage_google_account(
                 };
 
                 let token_store =
-                    crate::select_token_store(config.security.token_store, &paths.data_dir)?;
+                    manage::select_token_store(config.security.token_store, &paths.data_dir)?;
                 let mut next_config = config.clone();
                 match manage::remove_google_account_with_cleanup(
                     &mut next_config,
@@ -971,11 +972,14 @@ async fn run_manage_apple_account(config: &AppConfig) -> Result<PromptOutcome<()
 
         match action {
             AppleAccountAction::ShowLists => {
-                let apple = AppleRemindersProvider::new(
+                let Some(apple) = platform::build_local_provider(
                     config.providers.apple.subtasks_sqlite,
                     config.sync.snooze_sync_mode,
-                );
-                match apple.list_containers().await {
+                ) else {
+                    eprintln!("error: Apple Reminders is unavailable on this platform");
+                    continue;
+                };
+                match apple.as_task_provider().list_containers().await {
                     Ok(lists) => {
                         println!("Apple Reminders lists:");
                         crate::print_container_list(&lists);
@@ -985,7 +989,7 @@ async fn run_manage_apple_account(config: &AppConfig) -> Result<PromptOutcome<()
             }
             #[cfg(target_os = "macos")]
             AppleAccountAction::OpenRemindersSettings => {
-                if let Err(err) = tasktwine_macos::permissions::open_reminders_settings() {
+                if let Err(err) = platform::open_permission_settings(PermissionTarget::Reminders) {
                     eprintln!("error: {err}");
                 }
             }
@@ -1005,7 +1009,7 @@ pub(crate) fn open_fda_and_reveal_binary() {
     );
     match std::env::current_exe() {
         Ok(exe) => {
-            if let Err(err) = tasktwine_macos::permissions::reveal_in_finder(&exe) {
+            if let Err(err) = platform::reveal_in_file_manager(&exe) {
                 eprintln!(
                     "error: could not reveal '{}' in Finder: {err}",
                     exe.display()
@@ -1014,7 +1018,7 @@ pub(crate) fn open_fda_and_reveal_binary() {
         }
         Err(err) => eprintln!("error: could not locate current executable: {err}"),
     }
-    if let Err(err) = tasktwine_macos::permissions::open_full_disk_access_settings() {
+    if let Err(err) = platform::open_permission_settings(PermissionTarget::FullDiskAccess) {
         eprintln!("error: could not open Full Disk Access settings: {err}");
     }
 }
@@ -1159,28 +1163,20 @@ fn update_group_filters_and_persist(
     only_scheduled: bool,
     include_completed: bool,
 ) -> Result<bool> {
-    let existing = config
+    let mut updated_group = config
         .groups
         .iter()
         .find(|group| group.id == group_id)
+        .cloned()
         .ok_or_else(|| TaskTwineError::NotFound(format!("sync group '{group_id}'")))?;
-    let relaxed = (existing.only_scheduled && !only_scheduled)
-        || (!existing.include_completed && include_completed);
-
-    let mut updated_group = existing.clone();
     updated_group.only_scheduled = only_scheduled;
     updated_group.include_completed = include_completed;
 
+    let outcome = manage::update_sync_link(paths, updated_group)?;
     let mut next_config = config.clone();
-    next_config.update_group(updated_group)?;
-    next_config.save_to_path(&paths.config_path)?;
+    next_config.update_group(outcome.group)?;
     *config = next_config;
-
-    if relaxed && paths.state_db_path.exists() {
-        StateStore::open(&paths.state_db_path)?.reset_group_full_sync(group_id)
-    } else {
-        Ok(false)
-    }
+    Ok(outcome.full_sync_reset)
 }
 
 enum EndpointPickResult {
@@ -1405,7 +1401,7 @@ async fn pick_endpoint(
         match source {
             EndpointSource::Google(account) => {
                 let token_store =
-                    crate::select_token_store(config.security.token_store, &paths.data_dir)?;
+                    manage::select_token_store(config.security.token_store, &paths.data_dir)?;
                 let provider = match daemon::build_google_provider(config, &account, token_store) {
                     Ok(p) => p,
                     Err(err) => {
@@ -1506,11 +1502,14 @@ async fn fetch_apple_lists_with_retry(
     config: &AppConfig,
 ) -> Result<PromptOutcome<Vec<RemoteList>>> {
     loop {
-        let apple = AppleRemindersProvider::new(
+        let Some(apple) = platform::build_local_provider(
             config.providers.apple.subtasks_sqlite,
             config.sync.snooze_sync_mode,
-        );
-        match apple.list_containers().await {
+        ) else {
+            eprintln!("error: Apple Reminders is unavailable on this platform");
+            return Ok(PromptOutcome::Back);
+        };
+        match apple.as_task_provider().list_containers().await {
             Ok(lists) => return Ok(PromptOutcome::Value(lists)),
             Err(err) => {
                 eprintln!("error: could not access Apple Reminders: {err}");
@@ -1527,7 +1526,7 @@ async fn fetch_apple_lists_with_retry(
                     #[cfg(target_os = "macos")]
                     PromptOutcome::Value(RetryAction::OpenSettings) => {
                         if let Err(open_err) =
-                            tasktwine_macos::permissions::open_reminders_settings()
+                            platform::open_permission_settings(PermissionTarget::Reminders)
                         {
                             eprintln!("error: could not open Reminders settings: {open_err}");
                         }
@@ -1761,19 +1760,15 @@ async fn run_edit_single_link(
                     PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
                 }
 
+                let outcome = manage::remove_sync_link(paths, group_id)?;
                 let mut next_config = config.clone();
-                next_config.remove_group(group_id)?;
-                next_config.save_to_path(&paths.config_path)?;
+                next_config.remove_group(&outcome.removed_group.id)?;
                 *config = next_config;
                 mutated = true;
 
-                let removed_state = if paths.state_db_path.exists() {
-                    StateStore::open(&paths.state_db_path)?.delete_group(group_id)?
-                } else {
-                    false
-                };
                 println!(
-                    "Removed sync link '{group_id}' (local_state_deleted={removed_state}; remote tasks were not deleted)."
+                    "Removed sync link '{}' (local_state_deleted={}; remote tasks were not deleted).",
+                    outcome.removed_group.id, outcome.local_state_deleted
                 );
                 return Ok(PromptOutcome::Value(mutated));
             }
@@ -1880,20 +1875,23 @@ async fn run_doctor_menu(paths: &AppPaths) -> Result<PromptOutcome<()>> {
             ];
             match prompt_select("Quick actions:", options)? {
                 PromptOutcome::Value(DoctorQuickAction::OpenFullDiskAccess) => {
-                    if let Err(err) = tasktwine_macos::permissions::open_full_disk_access_settings()
+                    if let Err(err) =
+                        platform::open_permission_settings(PermissionTarget::FullDiskAccess)
                     {
                         eprintln!("error: {err}");
                     }
                 }
                 PromptOutcome::Value(DoctorQuickAction::OpenReminders) => {
-                    if let Err(err) = tasktwine_macos::permissions::open_reminders_settings() {
+                    if let Err(err) =
+                        platform::open_permission_settings(PermissionTarget::Reminders)
+                    {
                         eprintln!("error: {err}");
                     }
                 }
                 PromptOutcome::Value(DoctorQuickAction::RevealBinary) => {
                     match std::env::current_exe() {
                         Ok(exe) => {
-                            if let Err(err) = tasktwine_macos::permissions::reveal_in_finder(&exe) {
+                            if let Err(err) = platform::reveal_in_file_manager(&exe) {
                                 eprintln!("error: {err}");
                             }
                         }
@@ -1947,47 +1945,31 @@ fn run_service_menu(paths: &AppPaths, explicit_config: Option<&Path>) -> Result<
     }
 }
 
-/// Prompts to restart the background LaunchAgent when it is currently loaded.
+/// Prompts to restart the background service when it is currently loaded.
 pub(crate) fn maybe_prompt_service_reload(
     explicit_config: Option<&Path>,
 ) -> Result<PromptOutcome<()>> {
-    #[cfg(target_os = "macos")]
-    {
-        let cfg = match crate::build_launch_agent_config(explicit_config) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                eprintln!("warning: could not inspect LaunchAgent status: {err}");
-                return Ok(PromptOutcome::Value(()));
-            }
-        };
-        let status = match tasktwine_macos::launchd::status(&cfg) {
-            Ok(status) => status,
-            Err(err) => {
-                eprintln!("warning: could not inspect LaunchAgent status: {err}");
-                return Ok(PromptOutcome::Value(()));
-            }
-        };
-        if !status.loaded {
+    let status = match service::service_status(explicit_config) {
+        Ok(status) => status,
+        Err(err) => {
+            eprintln!("warning: could not inspect background service status: {err}");
             return Ok(PromptOutcome::Value(()));
         }
-
-        match prompt_confirm("Restart background service to apply changes?", true)? {
-            PromptOutcome::Value(true) => {
-                match tasktwine_macos::launchd::start(&cfg) {
-                    Ok(()) => println!("Restarted LaunchAgent '{}'", cfg.label),
-                    Err(err) => eprintln!("error: could not restart LaunchAgent: {err}"),
-                }
-                Ok(PromptOutcome::Value(()))
-            }
-            PromptOutcome::Value(false) | PromptOutcome::Back => Ok(PromptOutcome::Value(())),
-            PromptOutcome::Exit => Ok(PromptOutcome::Exit),
-        }
+    };
+    if !status.available || !status.loaded {
+        return Ok(PromptOutcome::Value(()));
     }
 
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = explicit_config;
-        Ok(PromptOutcome::Value(()))
+    match prompt_confirm("Restart background service to apply changes?", true)? {
+        PromptOutcome::Value(true) => {
+            match service::service_start(explicit_config) {
+                Ok(()) => println!("Restarted background service '{}'", status.label),
+                Err(err) => eprintln!("error: could not restart background service: {err}"),
+            }
+            Ok(PromptOutcome::Value(()))
+        }
+        PromptOutcome::Value(false) | PromptOutcome::Back => Ok(PromptOutcome::Value(())),
+        PromptOutcome::Exit => Ok(PromptOutcome::Exit),
     }
 }
 
@@ -2070,6 +2052,7 @@ mod tests {
             config_path: dir.join("config.toml"),
             data_dir: dir.join("data"),
             state_db_path: dir.join("data").join("state.sqlite3"),
+            sync_lock_path: dir.join("data").join("sync.lock"),
             log_dir: dir.join("logs"),
         };
 
@@ -2208,6 +2191,7 @@ mod tests {
             config_path: dir.join("config.toml"),
             data_dir: dir.join("data"),
             state_db_path: dir.join("data").join("state.sqlite3"),
+            sync_lock_path: dir.join("data").join("sync.lock"),
             log_dir: dir.join("logs"),
         };
 

@@ -19,6 +19,7 @@ tasktwine-core = { path = "crates/tasktwine-core" }
 tasktwine-macos = { path = "crates/tasktwine-macos" }
 tasktwine-provider-google = { path = "crates/tasktwine-provider-google" }
 tasktwine-provider-apple = { path = "crates/tasktwine-provider-apple" }
+tasktwine-service = { path = "crates/tasktwine-service" }
 
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.13", features = ["json", "form", "query"] }

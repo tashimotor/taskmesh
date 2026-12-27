@@ -5,9 +5,12 @@ use std::path::Path;
 
 use tasktwine_core::error::Result;
 use tasktwine_core::provider::ProviderKind;
+use tasktwine_service::manage;
+use tasktwine_service::paths::AppPaths;
+use tasktwine_service::platform::{self, BinarySigningInfo};
+use tasktwine_service::service;
 
 use crate::interactive::{self, MenuOption, PromptOutcome};
-use crate::{AppPaths, manage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InitialSyncChoice {
@@ -164,36 +167,34 @@ pub(crate) async fn run_outcome(
 }
 
 fn print_binary_signing_info() {
-    #[cfg(target_os = "macos")]
-    {
-        use tasktwine_macos::permissions::{
-            BinarySigningStatus, has_embedded_info_plist, inspect_binary_signing,
-        };
+    if !platform::capabilities().supports_code_signing_checks {
+        return;
+    }
 
-        match std::env::current_exe() {
-            Ok(exe) => {
-                match inspect_binary_signing(&exe) {
-                    BinarySigningStatus::Signed { summary } => {
-                        println!("Binary signing: signed ({summary})");
-                    }
-                    BinarySigningStatus::AdHoc => {
-                        println!("Binary signing: ad-hoc signed (re-run codesign after rebuilds)");
-                    }
-                    BinarySigningStatus::Unsigned => {
-                        println!("Binary signing: unsigned (macOS TCC prompts may repeat)");
-                    }
-                    BinarySigningStatus::Unknown(detail) => {
-                        println!("Binary signing: unknown ({detail})");
-                    }
+    match std::env::current_exe() {
+        Ok(exe) => {
+            match platform::inspect_binary_signing(&exe) {
+                BinarySigningInfo::Signed { summary } => {
+                    println!("Binary signing: signed ({summary})");
                 }
-                match has_embedded_info_plist(&exe) {
-                    Ok(true) => println!("Embedded Info.plist: present"),
-                    Ok(false) => println!("Embedded Info.plist: missing"),
-                    Err(err) => println!("Embedded Info.plist: unknown ({err})"),
+                BinarySigningInfo::AdHoc => {
+                    println!("Binary signing: ad-hoc signed (re-run codesign after rebuilds)");
                 }
+                BinarySigningInfo::Unsigned => {
+                    println!("Binary signing: unsigned (macOS TCC prompts may repeat)");
+                }
+                BinarySigningInfo::Unknown(detail) => {
+                    println!("Binary signing: unknown ({detail})");
+                }
+                BinarySigningInfo::Unsupported => {}
             }
-            Err(err) => println!("Binary signing: could not determine executable path ({err})"),
+            match platform::has_embedded_info_plist(&exe) {
+                Ok(true) => println!("Embedded Info.plist: present"),
+                Ok(false) => println!("Embedded Info.plist: missing"),
+                Err(err) => println!("Embedded Info.plist: unknown ({err})"),
+            }
         }
+        Err(err) => println!("Binary signing: could not determine executable path ({err})"),
     }
 }
 
@@ -202,7 +203,7 @@ fn run_full_disk_access_step(
 ) -> Result<PromptOutcome<()>> {
     #[cfg(target_os = "macos")]
     {
-        use tasktwine_provider_apple::{SubtasksProbeStatus, probe_subtasks_status};
+        use tasktwine_service::platform::SubtasksProbeState;
 
         if !config.uses_provider(ProviderKind::Apple) {
             println!("Skipped (no configured sync link uses Apple Reminders).");
@@ -210,14 +211,14 @@ fn run_full_disk_access_step(
         }
 
         loop {
-            match probe_subtasks_status(None) {
-                SubtasksProbeStatus::Available { readable_dbs } => {
+            match platform::probe_subtasks_state(None) {
+                SubtasksProbeState::Available { readable_dbs } => {
                     println!(
                         "[OK] Apple Reminders subtasks SQLite store readable ({readable_dbs} database(s))."
                     );
                     return Ok(PromptOutcome::Value(()));
                 }
-                SubtasksProbeStatus::PermissionDenied { path, detail } => {
+                SubtasksProbeState::PermissionDenied { path, detail } => {
                     println!(
                         "Full Disk Access is currently denied for '{}': {detail}.",
                         path.display()
@@ -250,10 +251,14 @@ fn run_full_disk_access_step(
                         PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
                     }
                 }
-                SubtasksProbeStatus::Unavailable { detail } => {
+                SubtasksProbeState::Unavailable { detail } => {
                     println!(
                         "Apple Reminders subtasks store unavailable ({detail}). Continuing in flat mode."
                     );
+                    return Ok(PromptOutcome::Value(()));
+                }
+                SubtasksProbeState::Unsupported => {
+                    println!("Skipped (macOS-only step).");
                     return Ok(PromptOutcome::Value(()));
                 }
             }
@@ -298,65 +303,61 @@ async fn run_initial_sync_step(paths: &AppPaths) -> Result<PromptOutcome<()>> {
 }
 
 fn run_launch_agent_step(explicit_config: Option<&Path>) -> Result<PromptOutcome<()>> {
-    #[cfg(target_os = "macos")]
-    {
-        let cfg = match crate::build_launch_agent_config(explicit_config) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                eprintln!("warning: could not build LaunchAgent config: {err}");
-                return Ok(PromptOutcome::Value(()));
-            }
-        };
-        let status = match tasktwine_macos::launchd::status(&cfg) {
-            Ok(status) => status,
-            Err(err) => {
-                eprintln!("warning: could not inspect LaunchAgent status: {err}");
-                return Ok(PromptOutcome::Value(()));
-            }
-        };
-
-        if status.loaded {
-            match interactive::prompt_confirm("Restart background service to apply changes?", true)?
-            {
-                PromptOutcome::Value(true) => match tasktwine_macos::launchd::start(&cfg) {
-                    Ok(()) => println!("Restarted LaunchAgent '{}'", cfg.label),
-                    Err(err) => eprintln!("error: could not restart LaunchAgent: {err}"),
-                },
-                PromptOutcome::Value(false) | PromptOutcome::Back => {}
-                PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
-            }
-        } else if status.installed {
-            match interactive::prompt_confirm("Start background service now?", true)? {
-                PromptOutcome::Value(true) => match tasktwine_macos::launchd::start(&cfg) {
-                    Ok(()) => println!("Started LaunchAgent '{}'", cfg.label),
-                    Err(err) => eprintln!("error: could not start LaunchAgent: {err}"),
-                },
-                PromptOutcome::Value(false) | PromptOutcome::Back => {}
-                PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
-            }
-        } else {
-            match interactive::prompt_confirm(
-                "Install and start background service (LaunchAgent)?",
-                true,
-            )? {
-                PromptOutcome::Value(true) => match tasktwine_macos::launchd::install(&cfg) {
-                    Ok(()) => println!(
-                        "Installed LaunchAgent '{}' at {}",
-                        cfg.label,
-                        cfg.plist_path.display()
-                    ),
-                    Err(err) => eprintln!("error: could not install LaunchAgent: {err}"),
-                },
-                PromptOutcome::Value(false) | PromptOutcome::Back => {}
-                PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
-            }
+    let status = match service::service_status(explicit_config) {
+        Ok(status) => status,
+        Err(err) => {
+            eprintln!("warning: could not inspect background service status: {err}");
+            return Ok(PromptOutcome::Value(()));
         }
-        Ok(PromptOutcome::Value(()))
+    };
+    if !status.available {
+        return Ok(PromptOutcome::Value(()));
     }
+    let manager = platform::capabilities().service_manager_name;
 
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = explicit_config;
-        Ok(PromptOutcome::Value(()))
+    if status.loaded {
+        match interactive::prompt_confirm("Restart background service to apply changes?", true)? {
+            PromptOutcome::Value(true) => match service::service_start(explicit_config) {
+                Ok(()) => println!("Restarted {manager} '{}'", status.label),
+                Err(err) => eprintln!("error: could not restart {manager}: {err}"),
+            },
+            PromptOutcome::Value(false) | PromptOutcome::Back => {}
+            PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
+        }
+    } else if status.installed {
+        match interactive::prompt_confirm("Start background service now?", true)? {
+            PromptOutcome::Value(true) => match service::service_start(explicit_config) {
+                Ok(()) => println!("Started {manager} '{}'", status.label),
+                Err(err) => eprintln!("error: could not start {manager}: {err}"),
+            },
+            PromptOutcome::Value(false) | PromptOutcome::Back => {}
+            PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
+        }
+    } else {
+        match interactive::prompt_confirm(
+            "Install and start background service (LaunchAgent)?",
+            true,
+        )? {
+            PromptOutcome::Value(true) => {
+                let exe = match std::env::current_exe() {
+                    Ok(path) => path,
+                    Err(err) => {
+                        eprintln!("error: could not locate current executable: {err}");
+                        return Ok(PromptOutcome::Value(()));
+                    }
+                };
+                match service::service_install(explicit_config, Some(&exe)) {
+                    Ok(plist_path) => println!(
+                        "Installed {manager} '{}' at {}",
+                        status.label,
+                        plist_path.display()
+                    ),
+                    Err(err) => eprintln!("error: could not install {manager}: {err}"),
+                }
+            }
+            PromptOutcome::Value(false) | PromptOutcome::Back => {}
+            PromptOutcome::Exit => return Ok(PromptOutcome::Exit),
+        }
     }
+    Ok(PromptOutcome::Value(()))
 }
