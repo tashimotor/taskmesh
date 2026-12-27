@@ -351,6 +351,42 @@ pub fn write_plist_atomic(cfg: &LaunchAgentConfig) -> Result<PathBuf> {
     Ok(cfg.plist_path.clone())
 }
 
+/// Reads the first `<string>` inside `<key>ProgramArguments</key><array>` from `plist_path`.
+///
+/// Returns `Ok(None)` when `plist_path` does not exist or does not declare a program argument.
+pub fn read_installed_program_path(plist_path: &Path) -> Result<Option<PathBuf>> {
+    let contents = match fs::read_to_string(plist_path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+
+    let Some((_, after_key)) = contents.split_once("<key>ProgramArguments</key>") else {
+        return Ok(None);
+    };
+    let Some(after_array) = after_key.trim_start().strip_prefix("<array>") else {
+        return Ok(None);
+    };
+    let Some((array_body, _)) = after_array.split_once("</array>") else {
+        return Ok(None);
+    };
+    if array_body.trim_start().starts_with("<string/>") {
+        return Ok(None);
+    }
+    let Some((_, after_open)) = array_body.split_once("<string>") else {
+        return Ok(None);
+    };
+    let Some((raw_program, _)) = after_open.split_once("</string>") else {
+        return Ok(None);
+    };
+
+    let program = unescape_xml(raw_program);
+    if program.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(PathBuf::from(program)))
+}
+
 /// Installs the LaunchAgent plist and bootstraps it in the current user's GUI launchd domain.
 pub fn install(cfg: &LaunchAgentConfig) -> Result<()> {
     #[cfg(target_os = "macos")]
@@ -530,6 +566,36 @@ fn escape_xml(input: &str) -> String {
             _ => out.push(ch),
         }
     }
+    out
+}
+
+fn unescape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx..];
+        if let Some(tail) = after_amp.strip_prefix("&amp;") {
+            out.push('&');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&lt;") {
+            out.push('<');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&gt;") {
+            out.push('>');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&quot;") {
+            out.push('"');
+            rest = tail;
+        } else if let Some(tail) = after_amp.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &after_amp[1..];
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -1161,6 +1227,44 @@ mod tests {
                 .filter(|c| c.starts_with("bootstrap:"))
                 .count(),
             2
+        );
+    }
+
+    #[test]
+    fn read_installed_program_path_parses_rendered_and_escaped_plist() {
+        let dir = TempDir::new();
+
+        let missing_plist = dir.0.join("missing.plist");
+        assert_eq!(read_installed_program_path(&missing_plist).unwrap(), None);
+
+        let plain_plist = dir.0.join("plain.plist");
+        let plain_program = PathBuf::from("/Applications/TaskTwine.app/Contents/MacOS/tasktwine");
+        let plain_cfg = LaunchAgentConfig {
+            label: LAUNCH_AGENT_LABEL.to_string(),
+            program_path: plain_program.clone(),
+            config_path: None,
+            log_dir: dir.0.join("logs"),
+            plist_path: plain_plist.clone(),
+        };
+        write_plist_atomic(&plain_cfg).unwrap();
+        assert_eq!(
+            read_installed_program_path(&plain_plist).unwrap(),
+            Some(plain_program)
+        );
+
+        let escaped_plist = dir.0.join("escaped.plist");
+        let escaped_program = PathBuf::from(r#"/Applications/A&B <bin> '1' "2"/tasktwine"#);
+        let escaped_cfg = LaunchAgentConfig {
+            label: LAUNCH_AGENT_LABEL.to_string(),
+            program_path: escaped_program.clone(),
+            config_path: Some(dir.0.join("config.toml")),
+            log_dir: dir.0.join("logs"),
+            plist_path: escaped_plist.clone(),
+        };
+        write_plist_atomic(&escaped_cfg).unwrap();
+        assert_eq!(
+            read_installed_program_path(&escaped_plist).unwrap(),
+            Some(escaped_program)
         );
     }
 }
