@@ -2263,10 +2263,12 @@ dependencies = [
 name = "tasktwine-service"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "directories",
  "tasktwine-core",
  "tasktwine-macos",
  "tasktwine-provider-apple",
+ "tasktwine-provider-google",
  "tokio",
  "uuid",
 ]

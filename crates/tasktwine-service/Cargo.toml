@@ -5,8 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+chrono.workspace = true
 directories.workspace = true
 tasktwine-core.workspace = true
+tasktwine-provider-google.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
