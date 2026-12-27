@@ -72,8 +72,8 @@ use crate::views::service_view::{
     ServiceControlAction, ServiceLogTab, ServiceLogsState, render_service_logs_view,
 };
 use crate::views::settings_view::{
-    ConflictPolicyOption, DeletePolicyOption, SettingsDraft, SnoozeSyncOption, SubtasksModeOption,
-    TokenStoreOption, conflict_policy_options, delete_policy_options,
+    ConflictPolicyOption, DeletePolicyOption, SettingsDraft, SettingsSyncState, SnoozeSyncOption,
+    SubtasksModeOption, TokenStoreOption, conflict_policy_options, delete_policy_options,
     parse_and_validate_settings_draft, render_settings_view, snooze_sync_options,
     subtasks_mode_options, token_store_options,
 };
@@ -233,8 +233,7 @@ pub struct WorkspaceView {
     pub settings_snooze_select: Entity<SelectState<SearchableVec<SnoozeSyncOption>>>,
     pub settings_token_store_select: Entity<SelectState<SearchableVec<TokenStoreOption>>>,
     pub settings_subtasks_select: Entity<SelectState<SearchableVec<SubtasksModeOption>>>,
-    pub settings_validation_error: Option<String>,
-    pub settings_saving: bool,
+    pub settings_sync_state: SettingsSyncState,
     mass_delete_target_select: Entity<SelectState<SearchableVec<MassDeleteTargetItem>>>,
     pub collapsed_task_parents: HashSet<String>,
     pub expanded_sync_runs: HashSet<String>,
@@ -468,6 +467,10 @@ impl WorkspaceView {
                             let next_run =
                                 snapshot.last_run.as_ref().map(|r| (r.id, r.finished_at));
                             let prev_route = view.state.route.clone();
+                            view.settings_sync_state.on_snapshot(
+                                snapshot.config_exists,
+                                snapshot.config_error.is_some(),
+                            );
                             view.state.reconcile_route(&snapshot);
                             view.state.capabilities = snapshot.capabilities;
                             view.state.snapshot = Some(snapshot);
@@ -511,8 +514,7 @@ impl WorkspaceView {
             settings_snooze_select,
             settings_token_store_select,
             settings_subtasks_select,
-            settings_validation_error: None,
-            settings_saving: false,
+            settings_sync_state: SettingsSyncState::default(),
             mass_delete_target_select,
             collapsed_task_parents: HashSet::new(),
             expanded_sync_runs: HashSet::new(),
@@ -585,6 +587,8 @@ impl WorkspaceView {
                     } else {
                         view.state.reconcile_route(&snapshot);
                     }
+                    view.settings_sync_state
+                        .on_snapshot(snapshot.config_exists, snapshot.config_error.is_some());
                     view.state.capabilities = snapshot.capabilities;
                     let valid_accounts: HashSet<&str> = snapshot
                         .google_accounts
@@ -925,21 +929,23 @@ impl WorkspaceView {
 
     /// Loads saved settings from `config.toml` into the persistent Settings form controls.
     pub fn load_settings_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_validation_error = None;
         if !self.state.paths.config_path.exists() {
+            self.settings_sync_state.mark_load_failed(None);
             cx.notify();
             return;
         }
         let config = match AppConfig::load_from_path(&self.state.paths.config_path) {
             Ok(config) => config,
             Err(err) => {
-                self.settings_validation_error = Some(format!("config.toml is invalid: {err}"));
+                self.settings_sync_state
+                    .mark_load_failed(Some(format!("config.toml is invalid: {err}")));
                 cx.notify();
                 return;
             }
         };
         let draft = SettingsDraft::from_config(&config);
         self.apply_settings_draft(&draft, window, cx);
+        self.settings_sync_state.mark_loaded();
         cx.notify();
     }
 
@@ -991,16 +997,23 @@ impl WorkspaceView {
         let Some(snapshot) = self.state.snapshot.as_ref() else {
             return;
         };
-        if !snapshot.config_exists || snapshot.config_error.is_some() {
-            window.push_notification(
-                Notification::warning(
-                    "Settings are read-only while config.toml is missing or invalid.",
-                ),
-                cx,
-            );
-            return;
-        }
-        if self.settings_saving {
+        let has_config_error = snapshot.config_error.is_some();
+        if self
+            .settings_sync_state
+            .is_read_only(true, snapshot.config_exists, has_config_error)
+        {
+            if !self.settings_sync_state.saving {
+                let message = if self.settings_sync_state.needs_reload(
+                    true,
+                    snapshot.config_exists,
+                    has_config_error,
+                ) {
+                    "Reload config.toml before saving settings."
+                } else {
+                    "Settings are read-only while config.toml is missing or invalid."
+                };
+                window.push_notification(Notification::warning(message), cx);
+            }
             return;
         }
 
@@ -1048,15 +1061,15 @@ impl WorkspaceView {
         let (sync, security, apple) = match parse_and_validate_settings_draft(&draft) {
             Ok(parsed) => parsed,
             Err(err) => {
-                self.settings_validation_error = Some(err.clone());
+                self.settings_sync_state.validation_error = Some(err.clone());
                 window.push_notification(Notification::error(err), cx);
                 cx.notify();
                 return;
             }
         };
 
-        self.settings_validation_error = None;
-        self.settings_saving = true;
+        self.settings_sync_state.validation_error = None;
+        self.settings_sync_state.saving = true;
         let paths = self.state.paths.clone();
         let apple_opt = self
             .state
@@ -1070,7 +1083,7 @@ impl WorkspaceView {
         self._settings_save_task = Some(cx.spawn_in(window, async move |this, cx| {
             let outcome = rx.recv().await;
             let _ = this.update_in(cx, |view, window, cx| {
-                view.settings_saving = false;
+                view.settings_sync_state.saving = false;
                 match outcome {
                     Ok(Ok(_)) => {
                         view.notify_config_changed("Settings saved.", window, cx);
@@ -1078,7 +1091,7 @@ impl WorkspaceView {
                     }
                     Ok(Err(err)) => {
                         let detail = err.to_string();
-                        view.settings_validation_error = Some(detail.clone());
+                        view.settings_sync_state.validation_error = Some(detail.clone());
                         window.push_notification(
                             Notification::error(format!("Failed to save settings: {detail}")),
                             cx,
@@ -1086,7 +1099,7 @@ impl WorkspaceView {
                     }
                     Err(_) => {
                         let detail = "Settings save task terminated unexpectedly.".to_string();
-                        view.settings_validation_error = Some(detail.clone());
+                        view.settings_sync_state.validation_error = Some(detail.clone());
                         window.push_notification(Notification::error(detail), cx);
                     }
                 }

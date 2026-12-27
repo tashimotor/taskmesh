@@ -203,6 +203,67 @@ pub fn subtasks_mode_options() -> Vec<SubtasksModeOption> {
     ]
 }
 
+/// Tracks whether the Settings form controls hold values loaded from a valid `config.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsSyncState {
+    pub loaded_from_valid_config: bool,
+    pub validation_error: Option<String>,
+    pub saving: bool,
+}
+
+impl SettingsSyncState {
+    /// Reconciles Settings form validity after a snapshot refresh.
+    ///
+    /// Missing or invalid configurations force the editor back to read-only and clear stale load
+    /// or validation errors. When a missing or invalid file later recovers while controls remain
+    /// unloaded, stale load errors are cleared while saving stays disabled until
+    /// [`Self::mark_loaded`] runs after a successful disk read.
+    pub fn on_snapshot(&mut self, config_exists: bool, has_config_error: bool) {
+        if !config_exists || has_config_error {
+            self.loaded_from_valid_config = false;
+            self.validation_error = None;
+        } else if !self.loaded_from_valid_config {
+            self.validation_error = None;
+        }
+    }
+
+    /// Marks the form controls as synchronized with a valid on-disk `config.toml`.
+    pub fn mark_loaded(&mut self) {
+        self.loaded_from_valid_config = true;
+        self.validation_error = None;
+    }
+
+    /// Marks the form controls as unloaded after a missing or failed `config.toml` read.
+    pub fn mark_load_failed(&mut self, error: Option<String>) {
+        self.loaded_from_valid_config = false;
+        self.validation_error = error;
+    }
+
+    /// Returns `true` when editor controls and `Save` must remain disabled.
+    pub fn is_read_only(
+        &self,
+        snapshot_loaded: bool,
+        config_exists: bool,
+        has_config_error: bool,
+    ) -> bool {
+        !snapshot_loaded
+            || !config_exists
+            || has_config_error
+            || !self.loaded_from_valid_config
+            || self.saving
+    }
+
+    /// Returns `true` when `config.toml` exists and is valid, yet form controls have not loaded it.
+    pub fn needs_reload(
+        &self,
+        snapshot_loaded: bool,
+        config_exists: bool,
+        has_config_error: bool,
+    ) -> bool {
+        snapshot_loaded && config_exists && !has_config_error && !self.loaded_from_valid_config
+    }
+}
+
 /// Editable string-backed draft mirroring `[sync]`, `[security]`, and `[providers.apple]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsDraft {
@@ -331,11 +392,19 @@ pub fn render_settings_view(view: &WorkspaceView, cx: &mut Context<WorkspaceView
     let caps = view.state.capabilities;
     let snapshot = view.state.snapshot.as_ref();
 
+    let snapshot_loaded = snapshot.is_some();
     let config_exists = snapshot.is_some_and(|snap| snap.config_exists);
     let config_error = snapshot.and_then(|snap| snap.config_error.clone());
     let is_corrupt = config_error.is_some();
-    let is_missing = snapshot.is_some() && !config_exists;
-    let read_only = is_corrupt || is_missing || snapshot.is_none() || view.settings_saving;
+    let is_missing = snapshot_loaded && !config_exists;
+    let needs_reload =
+        view.settings_sync_state
+            .needs_reload(snapshot_loaded, config_exists, is_corrupt);
+    let read_only =
+        view.settings_sync_state
+            .is_read_only(snapshot_loaded, config_exists, is_corrupt);
+    let reset_disabled =
+        !snapshot_loaded || is_missing || is_corrupt || view.settings_sync_state.saving;
     let config_path = snapshot
         .map(|snap| snap.config_path.clone())
         .unwrap_or_else(|| view.state.paths.config_path.clone());
@@ -395,13 +464,15 @@ pub fn render_settings_view(view: &WorkspaceView, cx: &mut Context<WorkspaceView
                         .flex_row()
                         .items_center()
                         .gap(px(6.))
-                        .when(view.settings_saving, |this| this.child(Spinner::new().small()))
+                        .when(view.settings_sync_state.saving, |this| {
+                            this.child(Spinner::new().small())
+                        })
                         .child(
                             Button::new("settings-reset-btn")
                                 .outline()
                                 .small()
-                                .disabled(read_only)
-                                .label("Reset")
+                                .disabled(reset_disabled)
+                                .label(if needs_reload { "Reload" } else { "Reset" })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.load_settings_from_disk(window, cx);
                                 })),
@@ -411,7 +482,7 @@ pub fn render_settings_view(view: &WorkspaceView, cx: &mut Context<WorkspaceView
                                 .primary()
                                 .small()
                                 .disabled(read_only)
-                                .label(if view.settings_saving {
+                                .label(if view.settings_sync_state.saving {
                                     "Saving…"
                                 } else {
                                     "Save"
@@ -512,8 +583,8 @@ pub fn render_settings_view(view: &WorkspaceView, cx: &mut Context<WorkspaceView
                                             .xsmall()
                                             .label("Reload")
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.request_full_refresh(cx);
                                                 this.load_settings_from_disk(window, cx);
+                                                this.request_full_refresh(cx);
                                             })),
                                     ),
                             ),
@@ -553,8 +624,43 @@ pub fn render_settings_view(view: &WorkspaceView, cx: &mut Context<WorkspaceView
                             ),
                     )
                 })
+                .when(needs_reload, |this| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .max_w(px(760.))
+                            .p(px(14.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(palette.status_warn_color().opacity(0.4))
+                            .bg(palette.status_warn_bg_color())
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(palette.text_color())
+                                    .child(
+                                        "config.toml is now available and valid. Reload settings from disk before editing so current values are not overwritten.",
+                                    ),
+                            )
+                            .child(
+                                Button::new("settings-needs-reload-btn")
+                                    .primary()
+                                    .xsmall()
+                                    .label("Reload")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.load_settings_from_disk(window, cx);
+                                    })),
+                            ),
+                    )
+                })
                 .when_some(
-                    view.settings_validation_error
+                    view.settings_sync_state
+                        .validation_error
                         .clone()
                         .filter(|_| !is_corrupt),
                     |this, err| {
@@ -930,7 +1036,7 @@ mod tests {
         ConflictPolicy, DeletePolicy, SnoozeSyncMode, SubtasksSqliteMode, TokenStoreKind,
     };
 
-    use super::{SettingsDraft, parse_and_validate_settings_draft};
+    use super::{SettingsDraft, SettingsSyncState, parse_and_validate_settings_draft};
 
     fn valid_draft() -> SettingsDraft {
         SettingsDraft {
@@ -1023,5 +1129,65 @@ mod tests {
         assert!((sync.max_delete_ratio - 1.0).abs() < f64::EPSILON);
         assert_eq!(security.token_store, TokenStoreKind::Keychain);
         assert_eq!(apple.subtasks_sqlite, SubtasksSqliteMode::Auto);
+    }
+
+    #[test]
+    fn settings_sync_state_gates_saving_across_corrupt_and_missing_recovery() {
+        let mut state = SettingsSyncState::default();
+        assert!(!state.loaded_from_valid_config);
+        assert!(state.is_read_only(true, true, true));
+        assert!(!state.needs_reload(true, true, true));
+
+        // Corrupt reload records a load error while keeping the form read-only.
+        state.mark_load_failed(Some("config.toml is invalid: bad syntax".to_string()));
+        assert!(!state.loaded_from_valid_config);
+        assert!(state.is_read_only(true, true, true));
+
+        // External fix flips snapshot to valid: stale error clears, yet saving stays blocked
+        // until `mark_loaded` confirms controls were reloaded from disk.
+        state.on_snapshot(true, false);
+        assert_eq!(state.validation_error, None);
+        assert!(!state.loaded_from_valid_config);
+        assert!(state.needs_reload(true, true, false));
+        assert!(state.is_read_only(true, true, false));
+
+        // Successful reload enables editing and saving.
+        state.mark_loaded();
+        assert!(state.loaded_from_valid_config);
+        assert!(!state.needs_reload(true, true, false));
+        assert!(!state.is_read_only(true, true, false));
+
+        // Inline save validation errors survive valid snapshot refreshes.
+        state.validation_error = Some("sync.poll_interval_secs must be >= 1".to_string());
+        state.on_snapshot(true, false);
+        assert_eq!(
+            state.validation_error.as_deref(),
+            Some("sync.poll_interval_secs must be >= 1")
+        );
+        assert!(!state.is_read_only(true, true, false));
+
+        // Active save keeps controls disabled.
+        state.saving = true;
+        assert!(state.is_read_only(true, true, false));
+        state.saving = false;
+
+        // Disappearing or newly corrupt file resets loaded flag and clears stale error.
+        state.on_snapshot(false, false);
+        assert!(!state.loaded_from_valid_config);
+        assert_eq!(state.validation_error, None);
+        assert!(state.is_read_only(true, false, false));
+        assert!(!state.needs_reload(true, false, false));
+
+        // Recreating the file requires an explicit reload before saving is allowed again.
+        state.on_snapshot(true, false);
+        assert!(!state.loaded_from_valid_config);
+        assert!(state.needs_reload(true, true, false));
+        assert!(state.is_read_only(true, true, false));
+
+        state.mark_loaded();
+        state.on_snapshot(true, true);
+        assert!(!state.loaded_from_valid_config);
+        assert_eq!(state.validation_error, None);
+        assert!(state.is_read_only(true, true, true));
     }
 }
