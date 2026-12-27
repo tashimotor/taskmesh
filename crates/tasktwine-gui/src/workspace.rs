@@ -758,15 +758,17 @@ impl WorkspaceView {
             let view_weak = view_weak.clone();
 
             alert
-                .confirm()
                 .title(format!("Log out of google:{account_title}?"))
                 .description(
                     "The stored OAuth token will be deleted. Client credentials and sync links remain unchanged.",
                 )
-                .ok_text("Log out")
-                .ok_variant(ButtonVariant::Danger)
-                .cancel_text("Cancel")
-                .button_props(DialogButtonProps::default().on_ok(move |_, window, cx| {
+                .button_props(
+                    DialogButtonProps::default()
+                        .show_cancel(true)
+                        .cancel_text("Cancel")
+                        .ok_text("Log out")
+                        .ok_variant(ButtonVariant::Danger)
+                        .on_ok(move |_, window, cx| {
                     let paths = paths.clone();
                     let account_task = account_ok.clone();
                     let (rx, _handle) =

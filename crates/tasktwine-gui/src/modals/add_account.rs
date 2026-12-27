@@ -125,6 +125,40 @@ fn slot_items(account_hint: &str) -> Vec<SlotItem> {
     ]
 }
 
+/// Returns the overwrite warning message for the selected credential storage slot.
+pub(crate) fn shared_default_overwrite_warning(
+    has_shared_default_secret: Option<bool>,
+    secret_slot: ClientSecretSlot,
+) -> Option<&'static str> {
+    if secret_slot != ClientSecretSlot::SharedDefault {
+        return None;
+    }
+    match has_shared_default_secret {
+        Some(false) => None,
+        Some(true) => {
+            Some("Saving to the shared default slot replaces existing default client credentials.")
+        }
+        None => Some(
+            "Saving to the shared default slot may replace existing default client credentials (checking…).",
+        ),
+    }
+}
+
+/// Resolves the credential slot after the background probe finishes without overriding user edits.
+pub(crate) fn resolve_probed_slot(
+    current_slot: ClientSecretSlot,
+    slot_dirty: bool,
+    has_shared_default_secret: bool,
+) -> ClientSecretSlot {
+    if slot_dirty {
+        current_slot
+    } else if has_shared_default_secret {
+        ClientSecretSlot::PerAccount
+    } else {
+        ClientSecretSlot::SharedDefault
+    }
+}
+
 fn check_shared_default_secret(paths: &AppPaths) -> (Vec<String>, bool) {
     let (existing, token_store_kind) = match load_or_init_empty(&paths.config_path) {
         Ok(cfg) => (cfg.configured_google_accounts(), cfg.security.token_store),
@@ -148,6 +182,7 @@ struct AddAccountDialogBody {
     has_shared_default_secret: bool,
     secret_path: Option<PathBuf>,
     secret_slot: ClientSecretSlot,
+    slot_dirty: bool,
     start_oauth: bool,
     submitting: bool,
     error: Option<String>,
@@ -156,7 +191,6 @@ struct AddAccountDialogBody {
     _subscriptions: Vec<Subscription>,
     _probe_task: Option<Task<()>>,
     _picker_task: Option<Task<()>>,
-    _submit_task: Option<Task<()>>,
 }
 
 impl AddAccountDialogBody {
@@ -201,6 +235,7 @@ impl AddAccountDialogBody {
         let slot_sub = cx.subscribe(&slot_select, |this, _, event, cx| {
             if let SelectEvent::Confirm(Some(slot)) = event {
                 this.secret_slot = *slot;
+                this.slot_dirty = true;
                 this.error = None;
                 cx.notify();
             }
@@ -216,11 +251,8 @@ impl AddAccountDialogBody {
                         body.existing_accounts = accounts;
                     }
                     body.has_shared_default_secret = has_shared;
-                    body.secret_slot = if has_shared {
-                        ClientSecretSlot::PerAccount
-                    } else {
-                        ClientSecretSlot::SharedDefault
-                    };
+                    body.secret_slot =
+                        resolve_probed_slot(body.secret_slot, body.slot_dirty, has_shared);
                     let label = body.label_input.read(cx).value().to_string();
                     let slot = body.secret_slot;
                     body.slot_select.update(cx, |select, cx| {
@@ -242,6 +274,7 @@ impl AddAccountDialogBody {
             has_shared_default_secret: false,
             secret_path: None,
             secret_slot: ClientSecretSlot::SharedDefault,
+            slot_dirty: false,
             start_oauth: true,
             submitting: false,
             error: None,
@@ -250,7 +283,6 @@ impl AddAccountDialogBody {
             _subscriptions: vec![label_sub, slot_sub],
             _probe_task: Some(probe_task),
             _picker_task: None,
-            _submit_task: None,
         }
     }
 
@@ -304,10 +336,17 @@ impl Render for AddAccountDialogBody {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| p.display().to_string())
         });
-        let show_overwrite_warn = self.provider == AddAccountProvider::Google
-            && self.secret_path.is_some()
-            && self.has_shared_default_secret
-            && self.secret_slot == ClientSecretSlot::SharedDefault;
+        let overwrite_warning =
+            if self.provider == AddAccountProvider::Google && self.secret_path.is_some() {
+                let known_shared = if self.checking_shared_secret {
+                    None
+                } else {
+                    Some(self.has_shared_default_secret)
+                };
+                shared_default_overwrite_warning(known_shared, self.secret_slot)
+            } else {
+                None
+            };
 
         div()
             .w_full()
@@ -448,12 +487,12 @@ impl Render for AddAccountDialogBody {
                                             .gap(px(4.))
                                             .child(field_label(palette, "Credential storage slot"))
                                             .child(Select::new(&self.slot_select).small())
-                                            .when(show_overwrite_warn, |warn_col| {
+                                            .when_some(overwrite_warning, |warn_col, warning| {
                                                 warn_col.child(
                                                     div()
                                                         .text_size(px(11.))
                                                         .text_color(palette.status_warn_color())
-                                                        .child("Saving to the shared default slot replaces existing default client credentials."),
+                                                        .child(warning),
                                                 )
                                             }),
                                     )
@@ -619,71 +658,84 @@ pub fn open_add_account_dialog(
                                     )
                                 });
                                 let body_done = body_submit.downgrade();
-                                let task = window.spawn(cx, async move |cx| {
-                                    let outcome = rx.recv().await;
-                                    let _ = cx.update(|window, cx| match outcome {
-                                        Ok(Ok(added)) => {
-                                            let _ = body_done.update(cx, |state, cx| {
-                                                state.submitting = false;
-                                                cx.notify();
-                                            });
-                                            if let Some(id) = dialog_id {
-                                                window.close_dialog_by_id(id, cx);
-                                            } else {
-                                                window.close_dialog(cx);
-                                            }
-                                            let msg = match added.imported_secret {
-                                                Some(info) => format!(
-                                                    "Added google:{} (credentials saved to '{}' slot).",
-                                                    added.account, info.slot
-                                                ),
-                                                None => format!(
-                                                    "Added google:{}.",
-                                                    added.account
-                                                ),
-                                            };
-                                            if let Some(view) = view_weak.upgrade() {
-                                                view.update(cx, |ws, cx| {
-                                                    ws.notify_config_changed(msg, window, cx);
-                                                    ws.open_route(
-                                                        Route::GoogleAccount {
-                                                            account: added.account.clone(),
-                                                        },
-                                                        cx,
-                                                    );
-                                                    ws.request_full_refresh(cx);
-                                                    if start_oauth {
-                                                        ws.start_google_oauth(
-                                                            added.account.clone(),
-                                                            window,
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        let outcome = rx.recv().await;
+                                        let _ = cx.update(|window, cx| match outcome {
+                                            Ok(Ok(added)) => {
+                                                let _ = body_done.update(cx, |state, cx| {
+                                                    state.submitting = false;
+                                                    cx.notify();
+                                                });
+                                                if let Some(id) = dialog_id {
+                                                    window.close_dialog_by_id(id, cx);
+                                                } else {
+                                                    window.close_dialog(cx);
+                                                }
+                                                let msg = match added.imported_secret {
+                                                    Some(info) => format!(
+                                                        "Added google:{} (credentials saved to '{}' slot).",
+                                                        added.account, info.slot
+                                                    ),
+                                                    None => format!("Added google:{}.", added.account),
+                                                };
+                                                if let Some(view) = view_weak.upgrade() {
+                                                    view.update(cx, |ws, cx| {
+                                                        ws.notify_config_changed(msg, window, cx);
+                                                        ws.open_route(
+                                                            Route::GoogleAccount {
+                                                                account: added.account.clone(),
+                                                            },
                                                             cx,
                                                         );
-                                                    }
-                                                });
+                                                        ws.request_full_refresh(cx);
+                                                        if start_oauth {
+                                                            ws.start_google_oauth(
+                                                                added.account.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    });
+                                                }
                                             }
-                                        }
-                                        Ok(Err(err)) => {
-                                            let _ = body_done.update(cx, |state, cx| {
-                                                state.submitting = false;
-                                                state.error = Some(err.to_string());
-                                                cx.notify();
-                                            });
-                                        }
-                                        Err(_) => {
-                                            let _ = body_done.update(cx, |state, cx| {
-                                                state.submitting = false;
-                                                state.error = Some(
-                                                    "Add account task terminated unexpectedly."
-                                                        .to_string(),
-                                                );
-                                                cx.notify();
-                                            });
-                                        }
-                                    });
-                                });
-                                body_submit.update(cx, |state, _| {
-                                    state._submit_task = Some(task);
-                                });
+                                            Ok(Err(err)) => {
+                                                let detail = err.to_string();
+                                                let updated = body_done
+                                                    .update(cx, |state, cx| {
+                                                        state.submitting = false;
+                                                        state.error = Some(detail.clone());
+                                                        cx.notify();
+                                                    })
+                                                    .is_ok();
+                                                if !updated {
+                                                    window.push_notification(
+                                                        Notification::error(format!(
+                                                            "Failed to add Google account: {detail}"
+                                                        )),
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                            Err(_) => {
+                                                let detail = "Add account task terminated unexpectedly.";
+                                                let updated = body_done
+                                                    .update(cx, |state, cx| {
+                                                        state.submitting = false;
+                                                        state.error = Some(detail.to_string());
+                                                        cx.notify();
+                                                    })
+                                                    .is_ok();
+                                                if !updated {
+                                                    window.push_notification(
+                                                        Notification::error(detail),
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                        });
+                                    })
+                                    .detach();
                             }
                             AddAccountProvider::Apple => {
                                 let (rx, _handle) = runtime.spawn_future(async move {
@@ -699,99 +751,118 @@ pub fn open_add_account_dialog(
                                             SubtasksSqliteMode::default(),
                                             SnoozeSyncMode::default(),
                                         ));
-                                    let lists = match platform::build_local_provider(subtasks, snooze)
-                                    {
-                                        Some(local) => local.as_task_provider().list_containers().await,
-                                        None => Err(tasktwine_core::error::TaskTwineError::Internal(
-                                            "Apple Reminders is unavailable on this platform"
-                                                .to_string(),
-                                        )),
-                                    };
+                                    let lists =
+                                        match platform::build_local_provider(subtasks, snooze) {
+                                            Some(local) => {
+                                                local.as_task_provider().list_containers().await
+                                            }
+                                            None => {
+                                                Err(tasktwine_core::error::TaskTwineError::Internal(
+                                                    "Apple Reminders is unavailable on this platform"
+                                                        .to_string(),
+                                                ))
+                                            }
+                                        };
                                     let access = platform::reminders_access_state();
                                     (lists, access)
                                 });
                                 let body_done = body_submit.downgrade();
-                                let task = window.spawn(cx, async move |cx| {
-                                    let outcome = rx.recv().await;
-                                    let _ = cx.update(|window, cx| match outcome {
-                                        Ok((Ok(lists), _access)) => {
-                                            let _ = body_done.update(cx, |state, cx| {
-                                                state.submitting = false;
-                                                cx.notify();
-                                            });
-                                            if let Some(id) = dialog_id {
-                                                window.close_dialog_by_id(id, cx);
-                                            } else {
-                                                window.close_dialog(cx);
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        let outcome = rx.recv().await;
+                                        let _ = cx.update(|window, cx| match outcome {
+                                            Ok((Ok(lists), _access)) => {
+                                                let _ = body_done.update(cx, |state, cx| {
+                                                    state.submitting = false;
+                                                    cx.notify();
+                                                });
+                                                if let Some(id) = dialog_id {
+                                                    window.close_dialog_by_id(id, cx);
+                                                } else {
+                                                    window.close_dialog(cx);
+                                                }
+                                                let count = lists.len();
+                                                if let Some(view) = view_weak.upgrade() {
+                                                    view.update(cx, |ws, cx| {
+                                                        ws.apple_remote_lists =
+                                                            RemoteListsState::Loaded(lists);
+                                                        ws.open_route(Route::AppleAccount, cx);
+                                                        ws.request_full_refresh(cx);
+                                                        window.push_notification(
+                                                            Notification::success(format!(
+                                                                "Apple Reminders connected ({count} list{} loaded).",
+                                                                if count == 1 { "" } else { "s" }
+                                                            )),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
                                             }
-                                            let count = lists.len();
-                                            if let Some(view) = view_weak.upgrade() {
-                                                view.update(cx, |ws, cx| {
-                                                    ws.apple_remote_lists =
-                                                        RemoteListsState::Loaded(lists);
-                                                    ws.open_route(Route::AppleAccount, cx);
-                                                    ws.request_full_refresh(cx);
+                                            Ok((Err(err), access)) => {
+                                                let detail = err.to_string();
+                                                let updated = body_done
+                                                    .update(cx, |state, cx| {
+                                                        state.submitting = false;
+                                                        state.error = Some(detail.clone());
+                                                        cx.notify();
+                                                    })
+                                                    .is_ok();
+                                                let denied = matches!(
+                                                    access,
+                                                    RemindersAccessState::Denied
+                                                        | RemindersAccessState::Restricted
+                                                        | RemindersAccessState::WriteOnly
+                                                );
+                                                if denied {
                                                     window.push_notification(
-                                                        Notification::success(format!(
-                                                            "Apple Reminders connected ({count} list{} loaded).",
-                                                            if count == 1 { "" } else { "s" }
+                                                        Notification::warning(
+                                                            "Apple Reminders access is denied. Open System Settings to grant access.",
+                                                        )
+                                                        .action(|_, _, cx| {
+                                                            let note = cx.entity().downgrade();
+                                                            Button::new("toast-open-reminders")
+                                                                .outline()
+                                                                .xsmall()
+                                                                .label("Open Reminders Settings")
+                                                                .on_click(move |_, window, cx| {
+                                                                    let _ = note.update(cx, |n, cx| {
+                                                                        n.dismiss(window, cx);
+                                                                    });
+                                                                    let _ = platform::open_permission_settings(
+                                                                        PermissionTarget::Reminders,
+                                                                    );
+                                                                })
+                                                        }),
+                                                        cx,
+                                                    );
+                                                } else if !updated {
+                                                    window.push_notification(
+                                                        Notification::error(format!(
+                                                            "Failed to connect Apple Reminders: {detail}"
                                                         )),
                                                         cx,
                                                     );
-                                                });
+                                                }
                                             }
-                                        }
-                                        Ok((Err(err), access)) => {
-                                            let _ = body_done.update(cx, |state, cx| {
-                                                state.submitting = false;
-                                                state.error = Some(err.to_string());
-                                                cx.notify();
-                                            });
-                                            let denied = matches!(
-                                                access,
-                                                RemindersAccessState::Denied
-                                                    | RemindersAccessState::Restricted
-                                                    | RemindersAccessState::WriteOnly
-                                            );
-                                            if denied {
-                                                window.push_notification(
-                                                    Notification::warning(
-                                                        "Apple Reminders access is denied. Open System Settings to grant access.",
-                                                    )
-                                                    .action(|_, _, cx| {
-                                                        let note = cx.entity().downgrade();
-                                                        Button::new("toast-open-reminders")
-                                                            .outline()
-                                                            .xsmall()
-                                                            .label("Open Reminders Settings")
-                                                            .on_click(move |_, window, cx| {
-                                                                let _ = note.update(cx, |n, cx| {
-                                                                    n.dismiss(window, cx);
-                                                                });
-                                                                let _ = platform::open_permission_settings(
-                                                                    PermissionTarget::Reminders,
-                                                                );
-                                                            })
-                                                    }),
-                                                    cx,
-                                                );
+                                            Err(_) => {
+                                                let detail = "Apple Reminders access check terminated unexpectedly.";
+                                                let updated = body_done
+                                                    .update(cx, |state, cx| {
+                                                        state.submitting = false;
+                                                        state.error = Some(detail.to_string());
+                                                        cx.notify();
+                                                    })
+                                                    .is_ok();
+                                                if !updated {
+                                                    window.push_notification(
+                                                        Notification::error(detail),
+                                                        cx,
+                                                    );
+                                                }
                                             }
-                                        }
-                                        Err(_) => {
-                                            let _ = body_done.update(cx, |state, cx| {
-                                                state.submitting = false;
-                                                state.error = Some(
-                                                    "Apple Reminders access check terminated unexpectedly."
-                                                        .to_string(),
-                                                );
-                                                cx.notify();
-                                            });
-                                        }
-                                    });
-                                });
-                                body_submit.update(cx, |state, _| {
-                                    state._submit_task = Some(task);
-                                });
+                                        });
+                                    })
+                                    .detach();
                             }
                         }
                         false
@@ -805,31 +876,35 @@ struct ImportSecretDialogBody {
     palette: TaskTwinePalette,
     mono_font: SharedString,
     account: String,
-    has_shared_default_secret: bool,
+    has_shared_default_secret: Option<bool>,
     secret_path: Option<PathBuf>,
     secret_slot: ClientSecretSlot,
     submitting: bool,
     error: Option<String>,
     slot_select: Entity<SelectState<SearchableVec<SlotItem>>>,
     _subscription: Subscription,
+    _probe_task: Option<Task<()>>,
     _picker_task: Option<Task<()>>,
-    _submit_task: Option<Task<()>>,
 }
 
 impl ImportSecretDialogBody {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         palette: TaskTwinePalette,
         mono_font: SharedString,
+        paths: AppPaths,
+        runtime: AppRuntime,
         account: String,
-        has_shared_default_secret: bool,
+        has_shared_default_secret: Option<bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_slot = if has_shared_default_secret || account != DEFAULT_GOOGLE_ACCOUNT {
-            ClientSecretSlot::PerAccount
-        } else {
-            ClientSecretSlot::SharedDefault
-        };
+        let initial_slot =
+            if has_shared_default_secret == Some(true) || account != DEFAULT_GOOGLE_ACCOUNT {
+                ClientSecretSlot::PerAccount
+            } else {
+                ClientSecretSlot::SharedDefault
+            };
         let slot_select = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(slot_items(&account)),
@@ -849,6 +924,20 @@ impl ImportSecretDialogBody {
             }
         });
 
+        let probe_task = if has_shared_default_secret.is_none() {
+            let (rx, _handle) = runtime.spawn_blocking(move || check_shared_default_secret(&paths));
+            Some(cx.spawn(async move |this, cx| {
+                if let Ok((_, has_shared)) = rx.recv().await {
+                    let _ = this.update(cx, |body, cx| {
+                        body.has_shared_default_secret = Some(has_shared);
+                        cx.notify();
+                    });
+                }
+            }))
+        } else {
+            None
+        };
+
         Self {
             palette,
             mono_font,
@@ -860,8 +949,8 @@ impl ImportSecretDialogBody {
             error: None,
             slot_select,
             _subscription: sub,
+            _probe_task: probe_task,
             _picker_task: None,
-            _submit_task: None,
         }
     }
 
@@ -903,8 +992,8 @@ impl Render for ImportSecretDialogBody {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| p.display().to_string())
         });
-        let show_overwrite_warn =
-            self.has_shared_default_secret && self.secret_slot == ClientSecretSlot::SharedDefault;
+        let overwrite_warning =
+            shared_default_overwrite_warning(self.has_shared_default_secret, self.secret_slot);
 
         div()
             .w_full()
@@ -957,12 +1046,12 @@ impl Render for ImportSecretDialogBody {
                     .gap(px(4.))
                     .child(field_label(palette, "Credential storage slot"))
                     .child(Select::new(&self.slot_select).small())
-                    .when(show_overwrite_warn, |col| {
+                    .when_some(overwrite_warning, |col, warning| {
                         col.child(
                             div()
                                 .text_size(px(11.))
                                 .text_color(palette.status_warn_color())
-                                .child("Saving to the shared default slot replaces existing default client credentials."),
+                                .child(warning),
                         )
                     }),
             )
@@ -986,14 +1075,15 @@ pub fn open_import_client_secret_dialog(
     let has_shared_default_secret = view
         .google_account_details
         .get(account)
-        .map(|d| d.has_shared_default_secret)
-        .unwrap_or(false);
+        .map(|d| d.has_shared_default_secret);
     let account_owned = account.to_string();
 
     let body = cx.new(|cx| {
         ImportSecretDialogBody::new(
             palette,
             mono_font,
+            paths.clone(),
+            runtime.clone(),
             account_owned.clone(),
             has_shared_default_secret,
             window,
@@ -1071,56 +1161,76 @@ pub fn open_import_client_secret_dialog(
                             )
                         });
                         let body_done = body_submit.downgrade();
-                        let task = window.spawn(cx, async move |cx| {
-                            let outcome = rx.recv().await;
-                            let _ = cx.update(|window, cx| match outcome {
-                                Ok(Ok(info)) => {
-                                    let _ = body_done.update(cx, |state, cx| {
-                                        state.submitting = false;
-                                        cx.notify();
-                                    });
-                                    if let Some(id) = dialog_id {
-                                        window.close_dialog_by_id(id, cx);
-                                    } else {
-                                        window.close_dialog(cx);
+                        window
+                            .spawn(cx, async move |cx| {
+                                let outcome = rx.recv().await;
+                                let _ = cx.update(|window, cx| match outcome {
+                                    Ok(Ok(info)) => {
+                                        let _ = body_done.update(cx, |state, cx| {
+                                            state.submitting = false;
+                                            cx.notify();
+                                        });
+                                        if let Some(id) = dialog_id {
+                                            window.close_dialog_by_id(id, cx);
+                                        } else {
+                                            window.close_dialog(cx);
+                                        }
+                                        if let Some(view) = view_weak.upgrade() {
+                                            view.update(cx, |ws, cx| {
+                                                ws.notify_config_changed(
+                                                    format!(
+                                                        "Imported client credentials into '{}' slot.",
+                                                        info.slot
+                                                    ),
+                                                    window,
+                                                    cx,
+                                                );
+                                                ws.reload_google_account_details(
+                                                    account.clone(),
+                                                    cx,
+                                                );
+                                                ws.request_full_refresh(cx);
+                                            });
+                                        }
                                     }
-                                    if let Some(view) = view_weak.upgrade() {
-                                        view.update(cx, |ws, cx| {
-                                            ws.notify_config_changed(
-                                                format!(
-                                                    "Imported client credentials into '{}' slot.",
-                                                    info.slot
-                                                ),
-                                                window,
+                                    Ok(Err(err)) => {
+                                        let detail = err.to_string();
+                                        let updated = body_done
+                                            .update(cx, |state, cx| {
+                                                state.submitting = false;
+                                                state.error = Some(detail.clone());
+                                                cx.notify();
+                                            })
+                                            .is_ok();
+                                        if !updated {
+                                            window.push_notification(
+                                                Notification::error(format!(
+                                                    "Failed to import client credentials: {detail}"
+                                                )),
                                                 cx,
                                             );
-                                            ws.reload_google_account_details(account.clone(), cx);
-                                            ws.request_full_refresh(cx);
-                                        });
+                                        }
                                     }
-                                }
-                                Ok(Err(err)) => {
-                                    let _ = body_done.update(cx, |state, cx| {
-                                        state.submitting = false;
-                                        state.error = Some(err.to_string());
-                                        cx.notify();
-                                    });
-                                }
-                                Err(_) => {
-                                    let _ = body_done.update(cx, |state, cx| {
-                                        state.submitting = false;
-                                        state.error = Some(
-                                            "Credential import task terminated unexpectedly."
-                                                .to_string(),
-                                        );
-                                        cx.notify();
-                                    });
-                                }
-                            });
-                        });
-                        body_submit.update(cx, |state, _| {
-                            state._submit_task = Some(task);
-                        });
+                                    Err(_) => {
+                                        let detail =
+                                            "Credential import task terminated unexpectedly.";
+                                        let updated = body_done
+                                            .update(cx, |state, cx| {
+                                                state.submitting = false;
+                                                state.error = Some(detail.to_string());
+                                                cx.notify();
+                                            })
+                                            .is_ok();
+                                        if !updated {
+                                            window.push_notification(
+                                                Notification::error(detail),
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                });
+                            })
+                            .detach();
                         false
                     }),
             )
@@ -1167,7 +1277,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        AddAccountDraft, AddAccountProvider, ClientSecretSlot, validate_add_account_draft,
+        AddAccountDraft, AddAccountProvider, ClientSecretSlot, resolve_probed_slot,
+        shared_default_overwrite_warning, validate_add_account_draft,
     };
 
     fn google_draft(label: &str) -> AddAccountDraft {
@@ -1216,5 +1327,45 @@ mod tests {
             start_oauth: false,
         };
         assert!(validate_add_account_draft(&apple).is_ok());
+    }
+
+    #[test]
+    fn shared_default_overwrite_warning_covers_unknown_present_and_absent_states() {
+        assert!(shared_default_overwrite_warning(None, ClientSecretSlot::PerAccount).is_none());
+        assert!(
+            shared_default_overwrite_warning(Some(true), ClientSecretSlot::PerAccount).is_none()
+        );
+        assert!(
+            shared_default_overwrite_warning(Some(false), ClientSecretSlot::SharedDefault)
+                .is_none()
+        );
+        assert!(
+            shared_default_overwrite_warning(Some(true), ClientSecretSlot::SharedDefault)
+                .is_some_and(|msg| msg.contains("replaces existing"))
+        );
+        assert!(
+            shared_default_overwrite_warning(None, ClientSecretSlot::SharedDefault)
+                .is_some_and(|msg| msg.contains("may replace"))
+        );
+    }
+
+    #[test]
+    fn resolve_probed_slot_preserves_user_selection_when_dirty() {
+        assert_eq!(
+            resolve_probed_slot(ClientSecretSlot::SharedDefault, false, true),
+            ClientSecretSlot::PerAccount
+        );
+        assert_eq!(
+            resolve_probed_slot(ClientSecretSlot::PerAccount, false, false),
+            ClientSecretSlot::SharedDefault
+        );
+        assert_eq!(
+            resolve_probed_slot(ClientSecretSlot::SharedDefault, true, true),
+            ClientSecretSlot::SharedDefault
+        );
+        assert_eq!(
+            resolve_probed_slot(ClientSecretSlot::PerAccount, true, false),
+            ClientSecretSlot::PerAccount
+        );
     }
 }
