@@ -140,7 +140,10 @@ if [[ ! -f "${GUI_ICON}" ]]; then
   echo "error: missing app icon at ${GUI_ICON}" >&2
   exit 1
 fi
-plutil -lint "${GUI_INFO_PLIST}" >/dev/null
+if ! plutil_out="$(plutil -lint "${GUI_INFO_PLIST}" 2>&1)"; then
+  echo "error: invalid bundle Info.plist at ${GUI_INFO_PLIST}: ${plutil_out}" >&2
+  exit 1
+fi
 warn_if_adhoc
 
 cargo build --release -p tasktwine-cli -p tasktwine-gui

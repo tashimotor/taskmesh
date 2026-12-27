@@ -117,34 +117,8 @@ pub fn load_google_account_details(paths: &AppPaths, account: &str) -> GoogleAcc
         }
     };
 
-    let has_shared_default_secret = token_store
-        .load_client_credentials(DEFAULT_GOOGLE_ACCOUNT)
-        .ok()
-        .flatten()
-        .is_some();
-
-    let credentials_status = match token_store.load_client_credentials(account) {
-        Ok(Some(_)) if account == DEFAULT_GOOGLE_ACCOUNT => {
-            GoogleCredentialSlotStatus::StoredSharedDefault
-        }
-        Ok(Some(_)) => GoogleCredentialSlotStatus::StoredPerAccount,
-        Ok(None) if has_shared_default_secret => GoogleCredentialSlotStatus::StoredSharedDefault,
-        Ok(None) => {
-            match describe_client_credentials_status(&config, token_store.as_ref(), account) {
-                Ok(label) if label == "present (fallback)" => GoogleCredentialSlotStatus::Fallback,
-                Ok(label) if label == "present (stored)" => {
-                    if account == DEFAULT_GOOGLE_ACCOUNT {
-                        GoogleCredentialSlotStatus::StoredSharedDefault
-                    } else {
-                        GoogleCredentialSlotStatus::StoredPerAccount
-                    }
-                }
-                Ok(_) => GoogleCredentialSlotStatus::Missing,
-                Err(err) => GoogleCredentialSlotStatus::Error(err.to_string()),
-            }
-        }
-        Err(err) => GoogleCredentialSlotStatus::Error(err.to_string()),
-    };
+    let (has_shared_default_secret, credentials_status) =
+        resolve_google_credential_status(&config, token_store.as_ref(), account);
 
     let (
         has_token,
@@ -175,6 +149,89 @@ pub fn load_google_account_details(paths: &AppPaths, account: &str) -> GoogleAcc
         effective_endpoint: effective.endpoint,
         is_endpoint_override,
     }
+}
+
+struct EmptyTokenStore;
+
+impl tasktwine_core::auth::TokenStore for EmptyTokenStore {
+    fn load_token(
+        &self,
+        _account: &str,
+    ) -> tasktwine_core::error::Result<Option<tasktwine_core::auth::OAuthToken>> {
+        Ok(None)
+    }
+
+    fn save_token(
+        &self,
+        _account: &str,
+        _token: &tasktwine_core::auth::OAuthToken,
+    ) -> tasktwine_core::error::Result<()> {
+        Ok(())
+    }
+
+    fn delete_token(&self, _account: &str) -> tasktwine_core::error::Result<()> {
+        Ok(())
+    }
+
+    fn load_client_credentials(
+        &self,
+        _account: &str,
+    ) -> tasktwine_core::error::Result<Option<tasktwine_core::auth::OAuthClientCredentials>> {
+        Ok(None)
+    }
+
+    fn save_client_credentials(
+        &self,
+        _account: &str,
+        _creds: &tasktwine_core::auth::OAuthClientCredentials,
+    ) -> tasktwine_core::error::Result<()> {
+        Ok(())
+    }
+
+    fn delete_client_credentials(&self, _account: &str) -> tasktwine_core::error::Result<()> {
+        Ok(())
+    }
+}
+
+/// Reads each Keychain/file credential slot at most once and delegates fallback resolution
+/// to `describe_client_credentials_status` with an empty store to avoid redundant reads.
+fn resolve_google_credential_status(
+    config: &tasktwine_core::config::AppConfig,
+    token_store: &dyn tasktwine_core::auth::TokenStore,
+    account: &str,
+) -> (bool, GoogleCredentialSlotStatus) {
+    let default_result = token_store.load_client_credentials(DEFAULT_GOOGLE_ACCOUNT);
+    let has_shared_default_secret = matches!(default_result, Ok(Some(_)));
+
+    if account == DEFAULT_GOOGLE_ACCOUNT {
+        let status = match default_result {
+            Ok(Some(_)) => GoogleCredentialSlotStatus::StoredSharedDefault,
+            Ok(None) => match describe_client_credentials_status(config, &EmptyTokenStore, account)
+            {
+                Ok(label) if label == "present (fallback)" => GoogleCredentialSlotStatus::Fallback,
+                Ok(_) => GoogleCredentialSlotStatus::Missing,
+                Err(err) => GoogleCredentialSlotStatus::Error(err.to_string()),
+            },
+            Err(err) => GoogleCredentialSlotStatus::Error(err.to_string()),
+        };
+        return (has_shared_default_secret, status);
+    }
+
+    let status = match token_store.load_client_credentials(account) {
+        Ok(Some(_)) => GoogleCredentialSlotStatus::StoredPerAccount,
+        Err(err) => GoogleCredentialSlotStatus::Error(err.to_string()),
+        Ok(None) => match default_result {
+            Ok(Some(_)) => GoogleCredentialSlotStatus::StoredSharedDefault,
+            Err(err) => GoogleCredentialSlotStatus::Error(err.to_string()),
+            Ok(None) => match describe_client_credentials_status(config, &EmptyTokenStore, account)
+            {
+                Ok(label) if label == "present (fallback)" => GoogleCredentialSlotStatus::Fallback,
+                Ok(_) => GoogleCredentialSlotStatus::Missing,
+                Err(err) => GoogleCredentialSlotStatus::Error(err.to_string()),
+            },
+        },
+    };
+    (has_shared_default_secret, status)
 }
 
 /// Formats the Subtasks SQLite probe status directly without reusing EventKit authorization state.
@@ -1341,5 +1398,97 @@ mod tests {
             format_subtasks_probe_state(Some(&SubtasksProbeState::Unsupported)).0,
             "Unsupported"
         );
+    }
+
+    #[test]
+    fn resolve_google_credential_status_reads_each_slot_at_most_once() {
+        use std::sync::{Arc, Mutex};
+        use tasktwine_core::auth::{OAuthClientCredentials, OAuthToken, TokenStore};
+        use tasktwine_core::config::AppConfig;
+        use tasktwine_core::error::Result;
+
+        struct CountingStore {
+            calls: Arc<Mutex<Vec<String>>>,
+            default_creds: Option<OAuthClientCredentials>,
+            account_creds: Option<OAuthClientCredentials>,
+            fail_default: bool,
+        }
+
+        impl TokenStore for CountingStore {
+            fn load_token(&self, _account: &str) -> Result<Option<OAuthToken>> {
+                Ok(None)
+            }
+            fn save_token(&self, _account: &str, _token: &OAuthToken) -> Result<()> {
+                Ok(())
+            }
+            fn delete_token(&self, _account: &str) -> Result<()> {
+                Ok(())
+            }
+            fn load_client_credentials(
+                &self,
+                account: &str,
+            ) -> Result<Option<OAuthClientCredentials>> {
+                self.calls.lock().unwrap().push(account.to_string());
+                if account == "default" {
+                    if self.fail_default {
+                        return Err(tasktwine_core::error::TaskTwineError::Auth(
+                            "keychain locked".to_string(),
+                        ));
+                    }
+                    Ok(self.default_creds.clone())
+                } else {
+                    Ok(self.account_creds.clone())
+                }
+            }
+            fn save_client_credentials(
+                &self,
+                _account: &str,
+                _creds: &OAuthClientCredentials,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn delete_client_credentials(&self, _account: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let cfg = AppConfig::empty();
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let store = CountingStore {
+            calls: calls.clone(),
+            default_creds: None,
+            account_creds: None,
+            fail_default: false,
+        };
+        let (has_shared, _status) =
+            super::resolve_google_credential_status(&cfg, &store, "default");
+        assert!(!has_shared);
+        assert_eq!(*calls.lock().unwrap(), vec!["default"]);
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let store = CountingStore {
+            calls: calls.clone(),
+            default_creds: None,
+            account_creds: None,
+            fail_default: false,
+        };
+        let (has_shared, _status) = super::resolve_google_credential_status(&cfg, &store, "work");
+        assert!(!has_shared);
+        assert_eq!(*calls.lock().unwrap(), vec!["default", "work"]);
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let store = CountingStore {
+            calls: calls.clone(),
+            default_creds: None,
+            account_creds: None,
+            fail_default: true,
+        };
+        let (has_shared, status) = super::resolve_google_credential_status(&cfg, &store, "work");
+        assert!(!has_shared);
+        assert!(matches!(
+            status,
+            super::GoogleCredentialSlotStatus::Error(msg) if msg.contains("keychain locked")
+        ));
     }
 }

@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 use tasktwine_core::config::TokenStoreKind;
 use tasktwine_core::model::TriggerKind;
-use tasktwine_service::dashboard::ServiceSnapshot;
+use tasktwine_service::dashboard::{GoogleAccountSnapshot, ServiceSnapshot};
 use tasktwine_service::platform::{
     BinarySigningInfo, PermissionTarget, RemindersAccessState, SubtasksProbeState,
 };
@@ -452,7 +452,7 @@ fn render_step_accounts(
                 .children(google_accounts.iter().map(|acct| {
                     let (status, tone) = google_account_status_meta(acct);
                     let account_name = acct.account.clone();
-                    let needs_signin = acct.has_client_credentials && !acct.has_token;
+                    let needs_signin = google_account_needs_signin(acct);
                     div()
                         .px(px(10.))
                         .py(px(7.))
@@ -513,15 +513,7 @@ fn render_step_accounts(
             let auth = snapshot
                 .map(|snap| snap.apple.reminders_auth)
                 .unwrap_or(RemindersAccessState::NotDetermined);
-            let (label, tone) = match auth {
-                RemindersAccessState::FullAccess => ("Full access", StatusTone::Ok),
-                RemindersAccessState::Denied | RemindersAccessState::Restricted => {
-                    ("Denied", StatusTone::Warn)
-                }
-                RemindersAccessState::WriteOnly => ("Write only", StatusTone::Warn),
-                RemindersAccessState::NotDetermined => ("Not requested", StatusTone::Subtle),
-                _ => ("Unknown", StatusTone::Subtle),
-            };
+            let (label, tone) = reminders_access_badge(auth);
             this.child(step_card(
                 palette,
                 "Apple Reminders access",
@@ -1048,5 +1040,72 @@ fn format_signing_info(info: &BinarySigningInfo) -> String {
         BinarySigningInfo::Unsigned => "unsigned".to_string(),
         BinarySigningInfo::Unknown(detail) => format!("unknown ({detail})"),
         BinarySigningInfo::Unsupported => "unsupported".to_string(),
+    }
+}
+
+fn google_account_needs_signin(acct: &GoogleAccountSnapshot) -> bool {
+    acct.has_client_credentials && (!acct.has_token || acct.token_expired_without_refresh)
+}
+
+fn reminders_access_badge(auth: RemindersAccessState) -> (&'static str, StatusTone) {
+    match auth {
+        RemindersAccessState::FullAccess => ("Full access", StatusTone::Ok),
+        RemindersAccessState::Denied => ("Denied", StatusTone::Warn),
+        RemindersAccessState::Restricted => ("Restricted", StatusTone::Warn),
+        RemindersAccessState::WriteOnly => ("Write only", StatusTone::Warn),
+        RemindersAccessState::NotDetermined => ("Not requested", StatusTone::Subtle),
+        _ => ("Unknown", StatusTone::Subtle),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tasktwine_service::dashboard::GoogleAccountSnapshot;
+    use tasktwine_service::platform::RemindersAccessState;
+
+    use crate::workspace::StatusTone;
+
+    #[test]
+    fn google_account_needs_signin_includes_expired_without_refresh() {
+        let base = GoogleAccountSnapshot {
+            account: "personal".to_string(),
+            has_client_credentials: true,
+            has_token: true,
+            token_expired_without_refresh: false,
+            error: None,
+        };
+        assert!(!super::google_account_needs_signin(&base));
+
+        let no_token = GoogleAccountSnapshot {
+            has_token: false,
+            ..base.clone()
+        };
+        assert!(super::google_account_needs_signin(&no_token));
+
+        let expired = GoogleAccountSnapshot {
+            token_expired_without_refresh: true,
+            ..base.clone()
+        };
+        assert!(super::google_account_needs_signin(&expired));
+
+        let no_secret = GoogleAccountSnapshot {
+            has_client_credentials: false,
+            has_token: false,
+            token_expired_without_refresh: true,
+            ..base
+        };
+        assert!(!super::google_account_needs_signin(&no_secret));
+    }
+
+    #[test]
+    fn reminders_access_badge_distinguishes_denied_and_restricted() {
+        assert_eq!(
+            super::reminders_access_badge(RemindersAccessState::Denied),
+            ("Denied", StatusTone::Warn)
+        );
+        assert_eq!(
+            super::reminders_access_badge(RemindersAccessState::Restricted),
+            ("Restricted", StatusTone::Warn)
+        );
     }
 }

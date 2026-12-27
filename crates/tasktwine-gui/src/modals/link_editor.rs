@@ -37,7 +37,7 @@ use crate::runtime::AppRuntime;
 use crate::state::Route;
 use crate::theme::TaskTwinePalette;
 use crate::views::account_view::RemoteListsState;
-use crate::workspace::WorkspaceView;
+use crate::workspace::{DialogSubmitFn, ModalFooter, WorkspaceView, close_dialog_by_slot};
 
 /// Sentinel value in the Apple Reminders list selector that switches to creating a new list.
 pub const CREATE_APPLE_LIST_SENTINEL: &str = "__create_new_apple_list__";
@@ -228,7 +228,23 @@ pub(crate) fn persist_link_save(
             endpoints: endpoints.clone(),
         };
         let mut outcome = update_sync_link(paths, group)?;
-        if endpoints_changed(original_endpoints, &endpoints)
+        let removed_endpoint = original_endpoints.len() > endpoints.len();
+        if removed_endpoint && paths.state_db_path.exists() {
+            // Match CLI endpoint removal by purging stale group mappings for the removed endpoint.
+            match StateStore::open(&paths.state_db_path)
+                .and_then(|store| store.delete_group(&group_id))
+            {
+                Ok(deleted) => {
+                    outcome.full_sync_reset = outcome.full_sync_reset || deleted;
+                }
+                Err(err) => {
+                    return Ok(LinkSaveOutcome::SavedWithoutFullSyncReset {
+                        outcome,
+                        reset_error: err.to_string(),
+                    });
+                }
+            }
+        } else if endpoints_changed(original_endpoints, &endpoints)
             && !outcome.full_sync_reset
             && paths.state_db_path.exists()
         {
@@ -1388,6 +1404,15 @@ impl Render for LinkEditorDialogBody {
                     ),
             )
             .when(resets_full_sync, |this| {
+                let removes_endpoint = self
+                    .original_group
+                    .as_ref()
+                    .is_some_and(|orig| orig.endpoints.len() > self.rows.len());
+                let notice = if removes_endpoint {
+                    "Saving clears local sync state for this link so remaining endpoints reconcile cleanly on the next sync."
+                } else {
+                    "Saving resets the full-sync watermark so tasks reconcile on the next sync."
+                };
                 this.child(
                     div()
                         .p(px(9.))
@@ -1397,7 +1422,7 @@ impl Render for LinkEditorDialogBody {
                         .bg(palette.status_accent_bg_color())
                         .text_size(px(11.5))
                         .text_color(palette.text_color())
-                        .child("Saving resets the full-sync watermark so tasks reconcile on the next sync."),
+                        .child(notice),
                 )
             })
             .when(!live_warnings.is_empty(), |this| {
@@ -1616,194 +1641,205 @@ fn present_link_editor_dialog(
         )
     });
 
-    let body_for_render = body.clone();
-    let body_for_ok = body.clone();
+    let body_submit = body.clone();
     let dialog_id_for_ok = dialog_id_slot.clone();
+    let workspace_for_ok = workspace_weak.clone();
+    let paths_for_ok = paths.clone();
+    let runtime_for_ok = runtime.clone();
+    let orig_eps_for_ok = original_endpoints.clone();
+    let on_ok: DialogSubmitFn = Rc::new(move |_, window, cx| {
+        if body_submit.read(cx).submitting {
+            return false;
+        }
+        let draft = body_submit.read(cx).draft(cx);
+        if let Err(err) = validate_link_editor_draft(&draft) {
+            body_submit.update(cx, |state, cx| {
+                state.error = Some(err);
+                cx.notify();
+            });
+            return false;
+        }
+        body_submit.update(cx, |state, cx| {
+            state.submitting = true;
+            state.error = None;
+            cx.notify();
+        });
+
+        let group_id = draft.group_id.trim().to_string();
+        let endpoints: Vec<GroupEndpoint> = draft
+            .endpoints
+            .iter()
+            .map(EndpointDraft::to_group_endpoint)
+            .collect();
+        let only_scheduled = draft.only_scheduled;
+        let include_completed = draft.include_completed;
+        let dialog_id_done = dialog_id_for_ok.clone();
+        let workspace_weak = workspace_for_ok.clone();
+        let paths = paths_for_ok.clone();
+        let orig_eps = orig_eps_for_ok.clone();
+        let removed_endpoint = orig_eps.len() > endpoints.len();
+        let is_edit_save = draft.is_edit;
+
+        let (rx, _handle) = runtime_for_ok.spawn_blocking(move || {
+            persist_link_save(
+                &paths,
+                is_edit_save,
+                group_id,
+                endpoints,
+                only_scheduled,
+                include_completed,
+                &orig_eps,
+            )
+        });
+
+        let body_done = body_submit.downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let outcome = rx.recv().await;
+                let _ = cx.update(|window, cx| match outcome {
+                    Ok(Ok(LinkSaveOutcome::Saved(saved))) => {
+                        let _ = body_done.update(cx, |state, cx| {
+                            state.submitting = false;
+                            cx.notify();
+                        });
+                        close_dialog_by_slot(&dialog_id_done, window, cx);
+                        let saved_id = saved.group.id.clone();
+                        let mut msg = if is_edit_save {
+                            if saved.full_sync_reset && removed_endpoint {
+                                format!("Saved sync link '{saved_id}' (local sync state cleared).")
+                            } else if saved.full_sync_reset {
+                                format!(
+                                    "Saved sync link '{saved_id}' (full-sync watermark reset)."
+                                )
+                            } else {
+                                format!("Saved sync link '{saved_id}'.")
+                            }
+                        } else {
+                            format!("Created sync link '{saved_id}'.")
+                        };
+                        if let Some(warning) = saved.warning {
+                            msg.push_str(&format!(" Warning: {warning}"));
+                        }
+                        if let Some(ws) = workspace_weak.upgrade() {
+                            ws.update(cx, |view, cx| {
+                                view.notify_config_changed(msg, window, cx);
+                                if !is_edit_save {
+                                    view.open_route(
+                                        Route::Link {
+                                            group_id: saved_id.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }
+                                view.request_full_refresh(cx);
+                                view.reload_active_link_tasks(cx);
+                            });
+                        }
+                    }
+                    Ok(Ok(LinkSaveOutcome::SavedWithoutFullSyncReset {
+                        outcome: saved,
+                        reset_error,
+                    })) => {
+                        let saved_id = saved.group.id.clone();
+                        let action_label = if removed_endpoint {
+                            "local sync state cleanup"
+                        } else {
+                            "full-sync reset"
+                        };
+                        let mut msg =
+                            format!("Saved sync link '{saved_id}', but {action_label} failed.");
+                        if let Some(warning) = saved.warning {
+                            msg.push_str(&format!(" Warning: {warning}"));
+                        }
+                        let detail = format!(
+                            "Config was saved for '{saved_id}', but {action_label} failed: {reset_error}. Retry Save changes to re-run it."
+                        );
+                        let updated = body_done
+                            .update(cx, |state, cx| {
+                                state.submitting = false;
+                                state.error = Some(detail.clone());
+                                cx.notify();
+                            })
+                            .is_ok();
+                        if let Some(ws) = workspace_weak.upgrade() {
+                            ws.update(cx, |view, cx| {
+                                view.notify_config_changed(msg, window, cx);
+                                view.request_full_refresh(cx);
+                                view.reload_active_link_tasks(cx);
+                            });
+                        }
+                        if !updated {
+                            window.push_notification(Notification::error(detail), cx);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let detail = err.to_string();
+                        let updated = body_done
+                            .update(cx, |state, cx| {
+                                state.submitting = false;
+                                state.error = Some(detail.clone());
+                                cx.notify();
+                            })
+                            .is_ok();
+                        if !updated {
+                            window.push_notification(
+                                Notification::error(format!("Failed to save sync link: {detail}")),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        let detail = "Sync link save task terminated unexpectedly.";
+                        let updated = body_done
+                            .update(cx, |state, cx| {
+                                state.submitting = false;
+                                state.error = Some(detail.to_string());
+                                cx.notify();
+                            })
+                            .is_ok();
+                        if !updated {
+                            window.push_notification(Notification::error(detail), cx);
+                        }
+                    }
+                });
+            })
+            .detach();
+        false
+    });
+
+    let footer = cx.new(|cx| {
+        ModalFooter::new(
+            body.clone(),
+            dialog_id_slot.clone(),
+            "link-editor-cancel",
+            "link-editor-confirm",
+            ButtonVariant::Primary,
+            move |state| {
+                let label = if state.submitting {
+                    if is_edit { "Saving…" } else { "Creating…" }
+                } else {
+                    ok_label
+                };
+                (SharedString::from(label), state.submitting)
+            },
+            on_ok.clone(),
+            None,
+            cx,
+        )
+    });
+
+    let body_for_render = body.clone();
+    let footer_for_render = footer.clone();
 
     let dialog_id = window.open_dialog(cx, move |dialog, _window, _cx| {
-        let body_submit = body_for_ok.clone();
-        let workspace_weak = workspace_weak.clone();
-        let dialog_id_slot = dialog_id_for_ok.clone();
-        let paths = paths.clone();
-        let runtime = runtime.clone();
-        let original_endpoints = original_endpoints.clone();
-
+        let on_ok = on_ok.clone();
         dialog
             .width(px(560.))
             .overlay_closable(false)
             .title(title.clone())
             .child(body_for_render.clone())
-            .button_props(
-                DialogButtonProps::default()
-                    .show_cancel(true)
-                    .cancel_text("Cancel")
-                    .ok_text(ok_label)
-                    .ok_variant(ButtonVariant::Primary)
-                    .on_ok(move |_, window, cx| {
-                        if body_submit.read(cx).submitting {
-                            return false;
-                        }
-                        let draft = body_submit.read(cx).draft(cx);
-                        if let Err(err) = validate_link_editor_draft(&draft) {
-                            body_submit.update(cx, |state, cx| {
-                                state.error = Some(err);
-                                cx.notify();
-                            });
-                            return false;
-                        }
-                        body_submit.update(cx, |state, cx| {
-                            state.submitting = true;
-                            state.error = None;
-                            cx.notify();
-                        });
-
-                        let group_id = draft.group_id.trim().to_string();
-                        let endpoints: Vec<GroupEndpoint> = draft
-                            .endpoints
-                            .iter()
-                            .map(EndpointDraft::to_group_endpoint)
-                            .collect();
-                        let only_scheduled = draft.only_scheduled;
-                        let include_completed = draft.include_completed;
-                        let dialog_id = dialog_id_slot.get();
-                        let workspace_weak = workspace_weak.clone();
-                        let paths = paths.clone();
-                        let orig_eps = original_endpoints.clone();
-                        let is_edit_save = draft.is_edit;
-
-                        let (rx, _handle) = runtime.spawn_blocking(move || {
-                            persist_link_save(
-                                &paths,
-                                is_edit_save,
-                                group_id,
-                                endpoints,
-                                only_scheduled,
-                                include_completed,
-                                &orig_eps,
-                            )
-                        });
-
-                        let body_done = body_submit.downgrade();
-                        window
-                            .spawn(cx, async move |cx| {
-                                let outcome = rx.recv().await;
-                                let _ = cx.update(|window, cx| match outcome {
-                                    Ok(Ok(LinkSaveOutcome::Saved(saved))) => {
-                                        let _ = body_done.update(cx, |state, cx| {
-                                            state.submitting = false;
-                                            cx.notify();
-                                        });
-                                        if let Some(id) = dialog_id {
-                                            window.close_dialog_by_id(id, cx);
-                                        } else {
-                                            window.close_dialog(cx);
-                                        }
-                                        let saved_id = saved.group.id.clone();
-                                        let mut msg = if is_edit_save {
-                                            if saved.full_sync_reset {
-                                                format!(
-                                                    "Saved sync link '{saved_id}' (full-sync watermark reset)."
-                                                )
-                                            } else {
-                                                format!("Saved sync link '{saved_id}'.")
-                                            }
-                                        } else {
-                                            format!("Created sync link '{saved_id}'.")
-                                        };
-                                        if let Some(warning) = saved.warning {
-                                            msg.push_str(&format!(" Warning: {warning}"));
-                                        }
-                                        if let Some(ws) = workspace_weak.upgrade() {
-                                            ws.update(cx, |view, cx| {
-                                                view.notify_config_changed(msg, window, cx);
-                                                if !is_edit_save {
-                                                    view.open_route(
-                                                        Route::Link {
-                                                            group_id: saved_id.clone(),
-                                                        },
-                                                        cx,
-                                                    );
-                                                }
-                                                view.request_full_refresh(cx);
-                                                view.reload_active_link_tasks(cx);
-                                            });
-                                        }
-                                    }
-                                    Ok(Ok(LinkSaveOutcome::SavedWithoutFullSyncReset {
-                                        outcome: saved,
-                                        reset_error,
-                                    })) => {
-                                        let saved_id = saved.group.id.clone();
-                                        let mut msg = format!(
-                                            "Saved sync link '{saved_id}', but full-sync reset failed."
-                                        );
-                                        if let Some(warning) = saved.warning {
-                                            msg.push_str(&format!(" Warning: {warning}"));
-                                        }
-                                        let detail = format!(
-                                            "Config was saved for '{saved_id}', but resetting the full-sync watermark failed: {reset_error}. Retry Save changes to re-run the reset."
-                                        );
-                                        let updated = body_done
-                                            .update(cx, |state, cx| {
-                                                state.submitting = false;
-                                                state.error = Some(detail.clone());
-                                                cx.notify();
-                                            })
-                                            .is_ok();
-                                        if let Some(ws) = workspace_weak.upgrade() {
-                                            ws.update(cx, |view, cx| {
-                                                view.notify_config_changed(msg, window, cx);
-                                                view.request_full_refresh(cx);
-                                                view.reload_active_link_tasks(cx);
-                                            });
-                                        }
-                                        if !updated {
-                                            window.push_notification(
-                                                Notification::error(detail),
-                                                cx,
-                                            );
-                                        }
-                                    }
-                                    Ok(Err(err)) => {
-                                        let detail = err.to_string();
-                                        let updated = body_done
-                                            .update(cx, |state, cx| {
-                                                state.submitting = false;
-                                                state.error = Some(detail.clone());
-                                                cx.notify();
-                                            })
-                                            .is_ok();
-                                        if !updated {
-                                            window.push_notification(
-                                                Notification::error(format!(
-                                                    "Failed to save sync link: {detail}"
-                                                )),
-                                                cx,
-                                            );
-                                        }
-                                    }
-                                    Err(_) => {
-                                        let detail = "Sync link save task terminated unexpectedly.";
-                                        let updated = body_done
-                                            .update(cx, |state, cx| {
-                                                state.submitting = false;
-                                                state.error = Some(detail.to_string());
-                                                cx.notify();
-                                            })
-                                            .is_ok();
-                                        if !updated {
-                                            window.push_notification(
-                                                Notification::error(detail),
-                                                cx,
-                                            );
-                                        }
-                                    }
-                                });
-                            })
-                            .detach();
-                        false
-                    }),
-            )
+            .footer(footer_for_render.clone())
+            .on_ok(move |ev, window, cx| on_ok(ev, window, cx))
     });
     dialog_id_slot.set(Some(dialog_id));
 }
@@ -2013,6 +2049,110 @@ mod tests {
 
         let persisted = AppConfig::load_from_path(&paths.config_path).unwrap();
         assert_eq!(persisted.groups[0].endpoints, updated_endpoints);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persist_link_save_deletes_group_state_when_endpoint_is_removed() {
+        use chrono::Utc;
+        use tasktwine_core::model::CanonicalTask;
+        use tasktwine_core::store::{ProviderBinding, StateStore};
+
+        let root = std::env::temp_dir().join(format!(
+            "tasktwine-gui-link-remove-ep-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let state_db_path = data_dir.join("state.sqlite3");
+        let paths = AppPaths {
+            config_path: root.join("config.toml"),
+            state_db_path: state_db_path.clone(),
+            log_dir: root.join("logs"),
+            sync_lock_path: data_dir.join("sync.lock"),
+            data_dir,
+        };
+
+        let original = SyncGroupConfig {
+            id: "trio".to_string(),
+            only_scheduled: false,
+            include_completed: true,
+            endpoints: vec![
+                GroupEndpoint {
+                    provider: ProviderKind::Google,
+                    account: Some("personal".to_string()),
+                    list: "~default".to_string(),
+                },
+                GroupEndpoint {
+                    provider: ProviderKind::Google,
+                    account: Some("work".to_string()),
+                    list: "Work".to_string(),
+                },
+                GroupEndpoint {
+                    provider: ProviderKind::Apple,
+                    account: None,
+                    list: "Shared".to_string(),
+                },
+            ],
+        };
+        let mut config = AppConfig::empty();
+        config.groups.push(original.clone());
+        config.save_to_path(&paths.config_path).unwrap();
+
+        let store = StateStore::open(&state_db_path).unwrap();
+        store.ensure_group("trio").unwrap();
+        let now = Utc::now();
+        store
+            .upsert_canonical_task(&CanonicalTask {
+                id: "t1".to_string(),
+                group_id: "trio".to_string(),
+                title: "Task 1".to_string(),
+                notes: None,
+                completed: false,
+                completed_at: None,
+                schedule: tasktwine_core::model::TaskSchedule::Unscheduled,
+                deadline_date: None,
+                recurrence: None,
+                starred: false,
+                priority: None,
+                parent_id: None,
+                position: None,
+                modified_at: Some(now),
+                deleted_at: None,
+            })
+            .unwrap();
+        store
+            .upsert_binding(&ProviderBinding {
+                group_id: "trio".to_string(),
+                canonical_id: "t1".to_string(),
+                provider_id: "apple".to_string(),
+                list_id: "apple-list-1".to_string(),
+                remote_task_id: "rem-1".to_string(),
+                remote_parent_id: None,
+                content_hash: None,
+                remote_modified_at: None,
+                last_synced_at: Some(now),
+            })
+            .unwrap();
+
+        let remaining_endpoints = original.endpoints[..2].to_vec();
+        let outcome = persist_link_save(
+            &paths,
+            true,
+            "trio".to_string(),
+            remaining_endpoints.clone(),
+            original.only_scheduled,
+            original.include_completed,
+            &original.endpoints,
+        )
+        .unwrap();
+        assert!(matches!(outcome, LinkSaveOutcome::Saved(_)));
+        assert!(store.get_group_state("trio").unwrap().is_none());
+        assert!(store.list_bindings_for_group("trio").unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

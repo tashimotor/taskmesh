@@ -5,7 +5,7 @@ use std::path::Path;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, WindowExt as _};
+use gpui_kit::component::{Disableable as _, IconName, Sizable as _, WindowExt as _};
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
@@ -78,6 +78,13 @@ fn execute_doctor_action(
             view.open_permission_settings_action(PermissionTarget::FullDiskAccess, window, cx);
         }
         DoctorAction::RevealPath(path) => {
+            if !path.exists() {
+                window.push_notification(
+                    Notification::warning(format!("Path does not exist yet: {}", path.display())),
+                    cx,
+                );
+                return;
+            }
             if let Err(err) = platform::reveal_in_file_manager(&path) {
                 window.push_notification(
                     Notification::error(format!("Could not reveal '{}': {err}", path.display())),
@@ -499,11 +506,7 @@ fn render_check_row(
                         Button::new(SharedString::from(format!("doctor-open-settings-{idx}")))
                             .outline()
                             .xsmall()
-                            .child(
-                                Icon::new(IconName::Settings)
-                                    .size(px(11.5))
-                                    .text_color(palette.text_muted_color()),
-                            )
+                            .icon(IconName::Settings)
                             .label("Settings")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_route_with_window(Route::Settings, window, cx);

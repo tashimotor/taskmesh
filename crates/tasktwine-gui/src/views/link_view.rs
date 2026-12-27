@@ -659,6 +659,7 @@ fn render_link_blocked_banner(
                         .label("Dismiss")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.state.blocked_group_id = None;
+                            this.state.blocked_group_recorded_at = None;
                             this.state.blocked_group_warnings.clear();
                             cx.notify();
                         })),

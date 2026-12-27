@@ -7,7 +7,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
 use tasktwine_core::store::SyncRunRecord;
-use tasktwine_service::dashboard::format_relative_time;
+use tasktwine_service::dashboard::{GUI_RECENT_RUNS_LIMIT, format_relative_time};
 
 use crate::theme::TaskTwinePalette;
 use crate::workspace::{StatusTone, WorkspaceView};
@@ -17,20 +17,25 @@ pub fn format_run_duration(started_at: DateTime<Utc>, finished_at: DateTime<Utc>
     let elapsed_ms = (finished_at - started_at).num_milliseconds().max(0);
     if elapsed_ms < 1000 {
         format!("{elapsed_ms}ms")
-    } else if elapsed_ms < 60_000 {
-        if elapsed_ms % 1000 == 0 {
-            format!("{}s", elapsed_ms / 1000)
-        } else {
-            format!("{:.1}s", elapsed_ms as f64 / 1000.0)
-        }
     } else {
-        let total_secs = elapsed_ms / 1000;
-        let mins = total_secs / 60;
-        let secs = total_secs % 60;
-        if secs == 0 {
-            format!("{mins}m")
+        // Round to tenths of a second before choosing seconds vs minutes so 59_950..=59_999ms
+        // format as "1m" instead of "60.0s".
+        let tenths = (elapsed_ms + 50) / 100;
+        if tenths < 600 {
+            if tenths % 10 == 0 {
+                format!("{}s", tenths / 10)
+            } else {
+                format!("{:.1}s", tenths as f64 / 10.0)
+            }
         } else {
-            format!("{mins}m {secs}s")
+            let total_secs = (tenths + 5) / 10;
+            let mins = total_secs / 60;
+            let secs = total_secs % 60;
+            if secs == 0 {
+                format!("{mins}m")
+            } else {
+                format!("{mins}m {secs}s")
+            }
         }
     }
 }
@@ -78,6 +83,10 @@ pub fn render_sync_runs(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) -
         );
     };
 
+    if let Some(err) = snapshot.state_db_error.as_deref() {
+        return render_empty_runs(palette, "Could not read sync history", err);
+    }
+
     if !snapshot.state_db_exists {
         return render_empty_runs(
             palette,
@@ -113,7 +122,7 @@ pub fn render_sync_runs(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) -
                 .text_size(px(12.))
                 .text_color(palette.text_muted_color())
                 .child(format!(
-                    "Showing {runs_count} recent run{} across all sync links (up to 50).",
+                    "Showing {runs_count} recent run{} across all sync links (up to {GUI_RECENT_RUNS_LIMIT}).",
                     if runs_count == 1 { "" } else { "s" }
                 )),
         )
@@ -361,12 +370,11 @@ pub fn render_sync_runs(view: &WorkspaceView, cx: &mut Context<WorkspaceView>) -
 }
 
 fn run_outcome_badge(run: &SyncRunRecord) -> (&'static str, StatusTone) {
-    if run.dry_run {
-        ("dry-run", StatusTone::Accent)
-    } else if run.success {
-        ("ok", StatusTone::Ok)
-    } else {
-        ("failed", StatusTone::Err)
+    match (run.dry_run, run.success) {
+        (true, true) => ("dry-run", StatusTone::Accent),
+        (true, false) => ("dry-run failed", StatusTone::Err),
+        (false, true) => ("ok", StatusTone::Ok),
+        (false, false) => ("failed", StatusTone::Err),
     }
 }
 
@@ -448,6 +456,18 @@ mod tests {
             "2.4s"
         );
         assert_eq!(
+            format_run_duration(start, start + Duration::milliseconds(59_949)),
+            "59.9s"
+        );
+        assert_eq!(
+            format_run_duration(start, start + Duration::milliseconds(59_950)),
+            "1m"
+        );
+        assert_eq!(
+            format_run_duration(start, start + Duration::milliseconds(59_999)),
+            "1m"
+        );
+        assert_eq!(
             format_run_duration(start, start + Duration::seconds(120)),
             "2m"
         );
@@ -478,6 +498,46 @@ mod tests {
         assert_eq!(
             super::format_run_duration_and_counters(&run),
             "1.5s · 2 created · 3 updated · 1 completed · 4 reopened · 5 deleted · 1 conflicts · 6 skipped"
+        );
+    }
+
+    #[test]
+    fn run_outcome_badge_distinguishes_failed_dry_run() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 27, 10, 0, 0).unwrap();
+        let make = |dry_run, success| SyncRunRecord {
+            id: Some(1),
+            trigger: TriggerKind::Manual,
+            started_at: now,
+            finished_at: now,
+            dry_run,
+            success,
+            created: 0,
+            updated: 0,
+            completed: 0,
+            reopened: 0,
+            deleted: 0,
+            conflicts: 0,
+            skipped: 0,
+            deletes_blocked: false,
+            elicitation_blocked: false,
+            warnings: Vec::new(),
+            error_message: None,
+        };
+        assert_eq!(
+            super::run_outcome_badge(&make(true, true)),
+            ("dry-run", crate::workspace::StatusTone::Accent)
+        );
+        assert_eq!(
+            super::run_outcome_badge(&make(true, false)),
+            ("dry-run failed", crate::workspace::StatusTone::Err)
+        );
+        assert_eq!(
+            super::run_outcome_badge(&make(false, true)),
+            ("ok", crate::workspace::StatusTone::Ok)
+        );
+        assert_eq!(
+            super::run_outcome_badge(&make(false, false)),
+            ("failed", crate::workspace::StatusTone::Err)
         );
     }
 }

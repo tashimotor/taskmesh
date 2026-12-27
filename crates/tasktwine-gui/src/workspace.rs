@@ -1,13 +1,15 @@
 //! Main GPUI workspace window shell, navigation sidebar, menus, and live refresh loop.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::dialog::{DialogButtonProps, DialogId};
+use gpui_kit::component::dialog::{DialogButtonProps, DialogFooter, DialogId};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::select::{SearchableVec, Select, SelectItem, SelectState};
@@ -16,10 +18,10 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, TitleBar, WindowExt as _,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem, MouseButton, OsAction,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, SystemMenuType, Task, Window, WindowBounds, WindowOptions, div,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Entity,
+    FocusHandle, InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem, MouseButton,
+    OsAction, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, SystemMenuType, Task, Window, WindowBounds, WindowOptions, div,
     prelude::FluentBuilder as _, px, size,
 };
 use tasktwine_core::config::{
@@ -412,7 +414,11 @@ impl WorkspaceView {
             )
         });
 
-        window.on_window_should_close(cx, |_window, _cx| true);
+        let close_runtime = runtime.clone();
+        window.on_window_should_close(cx, move |_window, _cx| {
+            close_runtime.cancel_active_oauth();
+            true
+        });
 
         let live_refresh_task = cx.spawn(async move |this, cx| {
             loop {
@@ -931,6 +937,7 @@ impl WorkspaceView {
     pub fn load_settings_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.state.paths.config_path.exists() {
             self.settings_sync_state.mark_load_failed(None);
+            self.request_full_refresh(cx);
             cx.notify();
             return;
         }
@@ -939,6 +946,7 @@ impl WorkspaceView {
             Err(err) => {
                 self.settings_sync_state
                     .mark_load_failed(Some(format!("config.toml is invalid: {err}")));
+                self.request_full_refresh(cx);
                 cx.notify();
                 return;
             }
@@ -1256,7 +1264,7 @@ impl WorkspaceView {
 
         let (result_rx, handle) = self.runtime.spawn_future(async move {
             authorize_google_account(&paths, &account_task, OAUTH_LOGIN_TIMEOUT, move |url| {
-                let _ = url_tx.send_blocking(url.to_string());
+                let _ = url_tx.try_send(url.to_string());
                 Ok(())
             })
             .await
@@ -1333,13 +1341,17 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Cancels an active Google OAuth authorization flow and aborts its background Tokio task.
-    pub fn cancel_google_oauth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn cancel_active_oauth_internal(&mut self) {
         self.oauth_generation = self.oauth_generation.wrapping_add(1);
         self.state.oauth_pending = None;
         self._oauth_task = None;
         self._oauth_url_task = None;
         self.runtime.cancel_active_oauth();
+    }
+
+    /// Cancels an active Google OAuth authorization flow and aborts its background Tokio task.
+    pub fn cancel_google_oauth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_active_oauth_internal();
         window.push_notification(Notification::info("Google sign-in cancelled."), cx);
         cx.notify();
     }
@@ -1532,126 +1544,134 @@ impl WorkspaceView {
             submitting: false,
             error: None,
         });
-        let dialog_id_slot: std::rc::Rc<std::cell::Cell<Option<DialogId>>> =
-            std::rc::Rc::new(std::cell::Cell::new(None));
-        let body_for_render = body.clone();
-        let body_for_ok = body.clone();
-        let dialog_id_for_ok = dialog_id_slot.clone();
+        let dialog_id_slot: Rc<Cell<Option<DialogId>>> = Rc::new(Cell::new(None));
         let title_account = account.clone();
         let blocked_by_links = !linking_groups.is_empty();
+        let body_submit = body.clone();
+        let dialog_id_for_ok = dialog_id_slot.clone();
+        let on_ok: DialogSubmitFn = Rc::new(move |_, window, cx| {
+            if blocked_by_links {
+                body_submit.update(cx, |state, cx| {
+                    state.error =
+                        Some("Remove or edit the sync links using this account first.".to_string());
+                    cx.notify();
+                });
+                return false;
+            }
+            let (submitting, purge_secrets, account) = {
+                let state = body_submit.read(cx);
+                (state.submitting, state.purge_secrets, state.account.clone())
+            };
+            if submitting {
+                return false;
+            }
+            body_submit.update(cx, |state, cx| {
+                state.submitting = true;
+                state.error = None;
+                cx.notify();
+            });
+
+            let dialog_id_done = dialog_id_for_ok.clone();
+            let paths = paths.clone();
+            let account_task = account.clone();
+            let (rx, _handle) = runtime.spawn_blocking(move || {
+                remove_google_account(&paths, &account_task, purge_secrets)
+            });
+            let body_done = body_submit.clone();
+            let view_weak = view_weak.clone();
+
+            window
+                .spawn(cx, async move |cx| {
+                    let outcome = rx.recv().await;
+                    let _ = cx.update(|window, cx| match outcome {
+                        Ok(Ok(result)) => {
+                            close_dialog_by_slot(&dialog_id_done, window, cx);
+                            let mut notes = Vec::new();
+                            if result.removed_token {
+                                notes.push("token removed");
+                            }
+                            if result.removed_client_credentials {
+                                notes.push("client credentials purged");
+                            }
+                            if result.preserved_shared_default {
+                                notes.push("shared 'default' credentials preserved");
+                            }
+                            let detail = if notes.is_empty() {
+                                format!("Removed google:{account}.")
+                            } else {
+                                format!("Removed google:{account} ({}).", notes.join(", "))
+                            };
+                            if let Some(view) = view_weak.upgrade() {
+                                view.update(cx, |ws, cx| {
+                                    if ws
+                                        .state
+                                        .oauth_pending
+                                        .as_ref()
+                                        .is_some_and(|pending| pending.account == account)
+                                    {
+                                        ws.cancel_active_oauth_internal();
+                                    }
+                                    ws.google_account_details.remove(&account);
+                                    ws.google_remote_lists.remove(&account);
+                                    ws.notify_config_changed(detail, window, cx);
+                                    ws.request_full_refresh(cx);
+                                });
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            body_done.update(cx, |state, cx| {
+                                state.submitting = false;
+                                state.error = Some(err.to_string());
+                                cx.notify();
+                            });
+                        }
+                        Err(_) => {
+                            body_done.update(cx, |state, cx| {
+                                state.submitting = false;
+                                state.error = Some(
+                                    "Remove account task terminated unexpectedly.".to_string(),
+                                );
+                                cx.notify();
+                            });
+                        }
+                    });
+                })
+                .detach();
+            false
+        });
+        let footer = cx.new(|cx| {
+            ModalFooter::new(
+                body.clone(),
+                dialog_id_slot.clone(),
+                "remove-acct-cancel",
+                "remove-acct-confirm",
+                ButtonVariant::Danger,
+                |state| {
+                    let blocked = !state.linking_groups.is_empty();
+                    let label = if state.submitting {
+                        "Removing…"
+                    } else {
+                        "Remove account"
+                    };
+                    (SharedString::from(label), blocked || state.submitting)
+                },
+                on_ok.clone(),
+                None,
+                cx,
+            )
+        });
+        let body_for_render = body.clone();
+        let footer_for_render = footer.clone();
 
         let dialog_id = window.open_dialog(cx, move |dialog, _window, _cx| {
-            let body_submit = body_for_ok.clone();
-            let paths = paths.clone();
-            let runtime = runtime.clone();
-            let view_weak = view_weak.clone();
-            let dialog_id_slot = dialog_id_for_ok.clone();
-
+            let on_ok = on_ok.clone();
             dialog
                 .width(px(460.))
                 .overlay_closable(false)
                 .title(format!("Remove google:{title_account}?"))
                 .child(body_for_render.clone())
-                .button_props(
-                    DialogButtonProps::default()
-                        .show_cancel(true)
-                        .cancel_text("Cancel")
-                        .ok_text("Remove account")
-                        .ok_variant(ButtonVariant::Danger)
-                        .on_ok(move |_, window, cx| {
-                            if blocked_by_links {
-                                body_submit.update(cx, |state, cx| {
-                                    state.error = Some(
-                                        "Remove or edit the sync links using this account first."
-                                            .to_string(),
-                                    );
-                                    cx.notify();
-                                });
-                                return false;
-                            }
-                            let (submitting, purge_secrets, account) = {
-                                let state = body_submit.read(cx);
-                                (state.submitting, state.purge_secrets, state.account.clone())
-                            };
-                            if submitting {
-                                return false;
-                            }
-                            body_submit.update(cx, |state, cx| {
-                                state.submitting = true;
-                                state.error = None;
-                                cx.notify();
-                            });
-
-                            let dialog_id = dialog_id_slot.get();
-                            let paths = paths.clone();
-                            let account_task = account.clone();
-                            let (rx, _handle) = runtime.spawn_blocking(move || {
-                                remove_google_account(&paths, &account_task, purge_secrets)
-                            });
-                            let body_done = body_submit.clone();
-                            let view_weak = view_weak.clone();
-
-                            window
-                                .spawn(cx, async move |cx| {
-                                    let outcome = rx.recv().await;
-                                    let _ = cx.update(|window, cx| match outcome {
-                                        Ok(Ok(result)) => {
-                                            if let Some(id) = dialog_id {
-                                                window.close_dialog_by_id(id, cx);
-                                            } else {
-                                                window.close_dialog(cx);
-                                            }
-                                            let mut notes = Vec::new();
-                                            if result.removed_token {
-                                                notes.push("token removed");
-                                            }
-                                            if result.removed_client_credentials {
-                                                notes.push("client credentials purged");
-                                            }
-                                            if result.preserved_shared_default {
-                                                notes
-                                                    .push("shared 'default' credentials preserved");
-                                            }
-                                            let detail = if notes.is_empty() {
-                                                format!("Removed google:{account}.")
-                                            } else {
-                                                format!(
-                                                    "Removed google:{account} ({}).",
-                                                    notes.join(", ")
-                                                )
-                                            };
-                                            if let Some(view) = view_weak.upgrade() {
-                                                view.update(cx, |ws, cx| {
-                                                    ws.google_account_details.remove(&account);
-                                                    ws.google_remote_lists.remove(&account);
-                                                    ws.notify_config_changed(detail, window, cx);
-                                                    ws.request_full_refresh(cx);
-                                                });
-                                            }
-                                        }
-                                        Ok(Err(err)) => {
-                                            body_done.update(cx, |state, cx| {
-                                                state.submitting = false;
-                                                state.error = Some(err.to_string());
-                                                cx.notify();
-                                            });
-                                        }
-                                        Err(_) => {
-                                            body_done.update(cx, |state, cx| {
-                                                state.submitting = false;
-                                                state.error = Some(
-                                                    "Remove account task terminated unexpectedly."
-                                                        .to_string(),
-                                                );
-                                                cx.notify();
-                                            });
-                                        }
-                                    });
-                                })
-                                .detach();
-                            false
-                        }),
-                )
+                .footer(footer_for_render.clone())
+                .on_ok(move |ev, window, cx| on_ok(ev, window, cx))
         });
         dialog_id_slot.set(Some(dialog_id));
     }
@@ -1991,17 +2011,20 @@ impl WorkspaceView {
         if let Some(selection) = blocked_selection_from_report(&report) {
             if let Some(group_id) = selection.preselected_group {
                 self.state.blocked_group_id = Some(group_id);
+                self.state.blocked_group_recorded_at = Some(report.finished_at);
                 self.state.blocked_group_warnings = selection.warnings;
             } else {
                 // Multiple groups were blocked; clear single-link banner state so the global
                 // banner surfaces all warnings and requires explicit target selection.
                 self.state.blocked_group_id = None;
+                self.state.blocked_group_recorded_at = None;
                 self.state.blocked_group_warnings.clear();
             }
         } else if request_group_filter.is_none()
             || request_group_filter.as_deref() == self.state.blocked_group_id.as_deref()
         {
             self.state.blocked_group_id = None;
+            self.state.blocked_group_recorded_at = None;
             self.state.blocked_group_warnings.clear();
         }
 
@@ -2076,9 +2099,43 @@ impl WorkspaceView {
         let view_weak = cx.entity().downgrade();
         let select_entity = self.mass_delete_target_select.clone();
         let select_for_confirm = self.mass_delete_target_select.clone();
+        let dialog_id_slot: Rc<Cell<Option<DialogId>>> = Rc::new(Cell::new(None));
+        let on_ok: DialogSubmitFn = Rc::new(move |_, window, cx| {
+            let selected = select_for_confirm.read(cx).selected_value().cloned();
+            let Some(target) = selected else {
+                window.push_notification(
+                    Notification::warning(
+                        "Select a sync link or All sync links before continuing.",
+                    ),
+                    cx,
+                );
+                return false;
+            };
+            let group_filter = match target {
+                MassDeleteTarget::All => None,
+                MassDeleteTarget::Group(id) => Some(id),
+            };
+            if let Some(view) = view_weak.upgrade() {
+                view.update(cx, |this, cx| {
+                    this.trigger_sync(
+                        SyncRequest {
+                            full: false,
+                            dry_run: false,
+                            allow_mass_delete: true,
+                            group_filter,
+                            trigger: TriggerKind::Manual,
+                        },
+                        window,
+                        cx,
+                    );
+                });
+            }
+            true
+        });
         let palette = self.palette;
+        let dialog_id_for_builder = dialog_id_slot.clone();
 
-        window.open_dialog(cx, move |dialog, _window, _cx| {
+        let dialog_id = window.open_dialog(cx, move |dialog, _window, _cx| {
             let body = div()
                 .w_full()
                 .flex()
@@ -2134,53 +2191,39 @@ impl WorkspaceView {
                         ),
                 );
 
-            let confirm_view = view_weak.clone();
-            let confirm_select = select_for_confirm.clone();
+            let on_ok_dialog = on_ok.clone();
+            let on_ok_button = on_ok.clone();
+            let cancel_slot = dialog_id_for_builder.clone();
+            let ok_slot = dialog_id_for_builder.clone();
             dialog
                 .width(px(480.))
                 .overlay_closable(false)
                 .title("Allow mass delete once?")
                 .child(body)
-                .button_props(
-                    DialogButtonProps::default()
-                        .show_cancel(true)
-                        .cancel_text("Cancel")
-                        .ok_text("Allow mass delete once")
-                        .ok_variant(ButtonVariant::Danger)
-                        .on_ok(move |_, window, cx| {
-                            let selected = confirm_select.read(cx).selected_value().cloned();
-                            let Some(target) = selected else {
-                                window.push_notification(
-                                    Notification::warning(
-                                        "Select a sync link or All sync links before continuing.",
-                                    ),
-                                    cx,
-                                );
-                                return false;
-                            };
-                            let group_filter = match target {
-                                MassDeleteTarget::All => None,
-                                MassDeleteTarget::Group(id) => Some(id),
-                            };
-                            if let Some(view) = confirm_view.upgrade() {
-                                view.update(cx, |this, cx| {
-                                    this.trigger_sync(
-                                        SyncRequest {
-                                            full: false,
-                                            dry_run: false,
-                                            allow_mass_delete: true,
-                                            group_filter,
-                                            trigger: TriggerKind::Manual,
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }
-                            true
-                        }),
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("mass-delete-cancel")
+                                .with_variant(ButtonVariant::default())
+                                .label("Cancel")
+                                .on_click(move |_, window, cx| {
+                                    close_dialog_by_slot(&cancel_slot, window, cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("mass-delete-confirm")
+                                .with_variant(ButtonVariant::Danger)
+                                .label("Allow mass delete once")
+                                .on_click(move |ev, window, cx| {
+                                    if on_ok_button(ev, window, cx) {
+                                        close_dialog_by_slot(&ok_slot, window, cx);
+                                    }
+                                }),
+                        ),
                 )
+                .on_ok(move |ev, window, cx| on_ok_dialog(ev, window, cx))
         });
+        dialog_id_slot.set(Some(dialog_id));
     }
 
     fn navigate(&mut self, route: Route, window: Option<&mut Window>, cx: &mut Context<Self>) {
@@ -3003,6 +3046,7 @@ impl Render for WorkspaceView {
                     Some(run),
                     &self.state.route,
                     self.state.blocked_group_id.as_deref(),
+                    self.state.blocked_group_recorded_at,
                 )
             });
         let config_error = self
@@ -3029,9 +3073,10 @@ impl Render for WorkspaceView {
                 this.runtime.cancel_active_oauth();
                 cx.quit();
             }))
-            .on_action(|_: &CloseWindow, window, _| {
+            .on_action(cx.listener(|this, _: &CloseWindow, window, _| {
+                this.runtime.cancel_active_oauth();
                 window.remove_window();
-            })
+            }))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| {
                 this.request_full_refresh(cx);
             }))
@@ -3223,6 +3268,97 @@ impl Render for WorkspaceView {
                     ),
             )
             .child(self.render_status_bar(cx))
+    }
+}
+
+pub(crate) type DialogSubmitFn = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) -> bool + 'static>;
+type ModalFooterButtonStateFn<B> = Box<dyn Fn(&B) -> (SharedString, bool) + 'static>;
+
+/// Closes the dialog tracked in `slot`, falling back to closing the active dialog.
+pub(crate) fn close_dialog_by_slot(
+    slot: &Rc<Cell<Option<DialogId>>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if let Some(id) = slot.get() {
+        window.close_dialog_by_id(id, cx);
+    } else {
+        window.close_dialog(cx);
+    }
+}
+
+/// Reactive dialog footer pinned outside the scroll region that updates whenever `body` notifies.
+pub(crate) struct ModalFooter<B: 'static> {
+    body: Entity<B>,
+    dialog_id_slot: Rc<Cell<Option<DialogId>>>,
+    cancel_id: &'static str,
+    ok_id: &'static str,
+    ok_variant: ButtonVariant,
+    button_state: ModalFooterButtonStateFn<B>,
+    on_ok: DialogSubmitFn,
+    on_cancel_click: Option<Rc<dyn Fn() + 'static>>,
+    _subscription: Subscription,
+}
+
+impl<B: 'static> ModalFooter<B> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        body: Entity<B>,
+        dialog_id_slot: Rc<Cell<Option<DialogId>>>,
+        cancel_id: &'static str,
+        ok_id: &'static str,
+        ok_variant: ButtonVariant,
+        button_state: impl Fn(&B) -> (SharedString, bool) + 'static,
+        on_ok: DialogSubmitFn,
+        on_cancel_click: Option<Rc<dyn Fn() + 'static>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let subscription = cx.observe(&body, |_, _, cx| cx.notify());
+        Self {
+            body,
+            dialog_id_slot,
+            cancel_id,
+            ok_id,
+            ok_variant,
+            button_state: Box::new(button_state),
+            on_ok,
+            on_cancel_click,
+            _subscription: subscription,
+        }
+    }
+}
+
+impl<B: 'static> Render for ModalFooter<B> {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (ok_label, ok_disabled) = (self.button_state)(self.body.read(cx));
+        let cancel_slot = self.dialog_id_slot.clone();
+        let on_cancel_click = self.on_cancel_click.clone();
+        let ok_slot = self.dialog_id_slot.clone();
+        let on_ok = self.on_ok.clone();
+
+        DialogFooter::new()
+            .child(
+                Button::new(self.cancel_id)
+                    .with_variant(ButtonVariant::default())
+                    .label("Cancel")
+                    .on_click(move |_, window, cx| {
+                        if let Some(cb) = &on_cancel_click {
+                            cb();
+                        }
+                        close_dialog_by_slot(&cancel_slot, window, cx);
+                    }),
+            )
+            .child(
+                Button::new(self.ok_id)
+                    .with_variant(self.ok_variant)
+                    .disabled(ok_disabled)
+                    .label(ok_label)
+                    .on_click(move |ev, window, cx| {
+                        if on_ok(ev, window, cx) {
+                            close_dialog_by_slot(&ok_slot, window, cx);
+                        }
+                    }),
+            )
     }
 }
 
@@ -3457,14 +3593,20 @@ pub(crate) fn blocked_run_banner_copy(run: &SyncRunRecord) -> (&'static str, &'s
 }
 
 /// Suppresses the global blocked banner when the active link already displays the targeted
-/// per-link blocked banner for the same link.
+/// per-link blocked banner for that same block event.
 pub(crate) fn should_show_global_blocked_banner(
     latest_blocked_run: Option<&SyncRunRecord>,
     route: &Route,
     blocked_group_id: Option<&str>,
+    blocked_recorded_at: Option<DateTime<Utc>>,
 ) -> bool {
-    if latest_blocked_run.is_none() {
+    let Some(run) = latest_blocked_run else {
         return false;
+    };
+    if let Some(recorded_at) = blocked_recorded_at
+        && run.finished_at > recorded_at
+    {
+        return true;
     }
     !matches!(
         (route, blocked_group_id),
@@ -3542,22 +3684,48 @@ mod tests {
         assert!(!should_show_global_blocked_banner(
             Some(&manual),
             &personal,
-            Some("personal")
+            Some("personal"),
+            Some(manual.finished_at),
+        ));
+        let older_manual = SyncRunRecord {
+            finished_at: manual.finished_at - chrono::Duration::seconds(5),
+            ..manual.clone()
+        };
+        assert!(!should_show_global_blocked_banner(
+            Some(&older_manual),
+            &personal,
+            Some("personal"),
+            Some(manual.finished_at),
+        ));
+        let newer_daemon = SyncRunRecord {
+            id: Some(2),
+            trigger: TriggerKind::Poll,
+            finished_at: manual.finished_at + chrono::Duration::seconds(5),
+            ..manual.clone()
+        };
+        assert!(should_show_global_blocked_banner(
+            Some(&newer_daemon),
+            &personal,
+            Some("personal"),
+            Some(manual.finished_at),
         ));
         assert!(should_show_global_blocked_banner(
             Some(&manual),
             &work,
-            Some("personal")
+            Some("personal"),
+            Some(manual.finished_at),
         ));
         assert!(should_show_global_blocked_banner(
             Some(&poll),
             &Route::Diagnostics,
-            Some("personal")
+            Some("personal"),
+            Some(poll.finished_at),
         ));
         assert!(!should_show_global_blocked_banner(
             None,
             &Route::Diagnostics,
-            Some("personal")
+            Some("personal"),
+            None,
         ));
     }
 

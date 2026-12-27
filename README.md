@@ -98,7 +98,7 @@ TASKTWINE_SIGN_IDENTITY="TaskTwine Local Dev" ./scripts/build-macos.sh --install
 
 ### Run the desktop app or interactive setup
 
-Open `TaskTwine.app` from `/Applications` (or `~/Applications`) for the native GPUI desktop interface, which matches macOS Light and Dark appearance automatically and includes accounts, sync links, read-only task trees with subtasks, `Sync Runs (All)` history (up to 50 runs), manual/dry/full sync controls, `Diagnostics`, `Service & Logs`, `Settings`, `Setup Wizard`, and the `⌘K` command palette. Pass `--config <PATH>` to `TaskTwine.app/Contents/MacOS/tasktwine-gui` to open an alternate configuration file. Closing the window hides it while leaving the app in the Dock; press `⌘Q` to quit.
+Open `TaskTwine.app` from `/Applications` (or `~/Applications`) for the native GPUI desktop interface, which matches macOS Light and Dark appearance automatically and includes accounts, sync links, read-only task trees with subtasks, `Sync Runs (All)` history (up to 50 runs), manual/dry/full sync controls, `Diagnostics`, `Service & Logs`, `Settings`, `Setup Wizard`, and the `⌘K` command palette. Pass `--config <PATH>` to `TaskTwine.app/Contents/MacOS/tasktwine-gui` to open an alternate configuration file. Closing the window closes it while leaving the app in the Dock; click the Dock icon to reopen the workspace, or press `⌘Q` to quit.
 
 Alternatively, launch TaskTwine in a terminal:
 
