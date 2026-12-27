@@ -7,6 +7,7 @@ members = [
     "crates/tasktwine-provider-apple",
     "crates/tasktwine-service",
     "crates/tasktwine-cli",
+    "crates/tasktwine-gui",
 ]
 
 [workspace.package]
@@ -50,3 +51,5 @@ rand = "0.9"
 url = "2"
 open = "5"
 inquire = "0.9"
+gpui-kit = { version = "1.1", default-features = false, features = ["gpui-pre", "component", "assets"] }
+async-channel = "2"

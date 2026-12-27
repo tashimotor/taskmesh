@@ -1,0 +1,17 @@
+[package]
+name = "tasktwine-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tasktwine-gui"
+path = "src/main.rs"
+
+[dependencies]
+async-channel.workspace = true
+chrono.workspace = true
+gpui-kit.workspace = true
+tasktwine-core.workspace = true
+tasktwine-service.workspace = true
+tokio.workspace = true
