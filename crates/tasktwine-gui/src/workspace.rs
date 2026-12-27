@@ -39,7 +39,9 @@ use crate::state::{
     Route, SyncProgressState, TaskFilter, WorkspaceState, default_route_for_snapshot,
 };
 use crate::theme::{TaskTwinePalette, apply_theme};
-use crate::views::link_view::{apply_sync_event, render_link_workspace};
+use crate::views::link_view::{
+    apply_sync_event, render_dry_run_card, render_link_workspace, render_sync_progress_banner,
+};
 
 const WINDOW_WIDTH: f32 = 1080.0;
 const WINDOW_HEIGHT: f32 = 720.0;
@@ -608,23 +610,16 @@ impl WorkspaceView {
         self.state.last_dry_run_report = None;
         self.last_dry_run_group_filter = None;
 
-        let blocked_groups: Vec<_> = report
-            .groups
-            .iter()
-            .filter(|group| group.deletes_blocked)
-            .collect();
-        if let Some(first_blocked) = blocked_groups.first() {
-            let mut warnings = first_blocked.warnings.clone();
-            if blocked_groups.len() > 1 {
-                let others = blocked_groups[1..]
-                    .iter()
-                    .map(|g| g.group_id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                warnings.push(format!("Also blocked: {others}"));
+        if let Some(selection) = blocked_selection_from_report(&report) {
+            if let Some(group_id) = selection.preselected_group {
+                self.state.blocked_group_id = Some(group_id);
+                self.state.blocked_group_warnings = selection.warnings;
+            } else {
+                // Multiple groups were blocked; clear single-link banner state so the global
+                // banner surfaces all warnings and requires explicit target selection.
+                self.state.blocked_group_id = None;
+                self.state.blocked_group_warnings.clear();
             }
-            self.state.blocked_group_id = Some(first_blocked.group_id.clone());
-            self.state.blocked_group_warnings = warnings;
         } else if request_group_filter.is_none()
             || request_group_filter.as_deref() == self.state.blocked_group_id.as_deref()
         {
@@ -1355,8 +1350,9 @@ impl WorkspaceView {
     ) -> impl IntoElement {
         let palette = self.palette;
         let sync_busy = self.state.sync_progress.is_some();
+        let (heading, fallback_warning) = blocked_run_banner_copy(run);
         let warnings_text = if run.warnings.is_empty() {
-            "A recent background sync blocked mass deletions.".to_string()
+            fallback_warning.to_string()
         } else {
             run.warnings.join(" · ")
         };
@@ -1398,7 +1394,7 @@ impl WorkspaceView {
                                     .text_size(px(12.5))
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(palette.text_color())
-                                    .child("Mass deletes blocked by daemon"),
+                                    .child(heading),
                             )
                             .child(
                                 div()
@@ -1736,11 +1732,19 @@ impl WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette;
+        let mono_font = self.mono_font(cx);
         let blocked_run = self
             .state
             .snapshot
             .as_ref()
-            .and_then(|snap| snap.latest_blocked_run.clone());
+            .and_then(|snap| snap.latest_blocked_run.clone())
+            .filter(|run| {
+                should_show_global_blocked_banner(
+                    Some(run),
+                    &self.state.route,
+                    self.state.blocked_group_id.as_deref(),
+                )
+            });
         let config_error = self
             .state
             .snapshot
@@ -1753,6 +1757,10 @@ impl Render for WorkspaceView {
             .and_then(|snap| snap.state_db_error.clone());
         let error_banner = self.state.error_banner.clone();
         let status_banner = self.state.status_banner.clone();
+        let sync_progress = self.state.sync_progress.clone();
+        let sync_busy = sync_progress.is_some();
+        let dry_run_report = self.state.last_dry_run_report.clone();
+        let dry_run_group_filter = self.last_dry_run_group_filter.clone();
 
         div()
             .key_context("TaskTwineWorkspace")
@@ -1937,6 +1945,23 @@ impl Render for WorkspaceView {
                                         ),
                                 )
                             })
+                            .when_some(sync_progress, |this, progress| {
+                                this.child(render_sync_progress_banner(
+                                    palette,
+                                    mono_font.clone(),
+                                    &progress,
+                                ))
+                            })
+                            .when_some(dry_run_report, |this, report| {
+                                this.child(render_dry_run_card(
+                                    palette,
+                                    mono_font.clone(),
+                                    &report,
+                                    dry_run_group_filter.clone(),
+                                    sync_busy,
+                                    cx,
+                                ))
+                            })
                             .child(self.render_content(cx)),
                     ),
             )
@@ -2039,6 +2064,71 @@ fn format_poll_interval(secs: u64) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BlockedSelection {
+    pub(crate) preselected_group: Option<String>,
+    pub(crate) warnings: Vec<String>,
+}
+
+/// Resolves the dialog target scope and scoped warnings for a blocked [`SyncReport`].
+///
+/// Single-group blocks preselect that link with only its own warnings; multi-group blocks (or
+/// reports lacking a specific blocked group flag) leave the selection unset and surface the full
+/// report warnings so the user explicitly chooses the target scope.
+pub(crate) fn blocked_selection_from_report(report: &SyncReport) -> Option<BlockedSelection> {
+    if !report.deletes_blocked {
+        return None;
+    }
+    let blocked_groups: Vec<_> = report
+        .groups
+        .iter()
+        .filter(|group| group.deletes_blocked)
+        .collect();
+    match blocked_groups.as_slice() {
+        [single] => Some(BlockedSelection {
+            preselected_group: Some(single.group_id.clone()),
+            warnings: single.warnings.clone(),
+        }),
+        _ => Some(BlockedSelection {
+            preselected_group: None,
+            warnings: report.warnings.clone(),
+        }),
+    }
+}
+
+/// Returns the heading and fallback message matching the trigger of a blocked sync run.
+pub(crate) fn blocked_run_banner_copy(run: &SyncRunRecord) -> (&'static str, &'static str) {
+    match run.trigger {
+        TriggerKind::Manual => (
+            "Mass deletes blocked by manual sync",
+            "A recent manual sync blocked mass deletions.",
+        ),
+        TriggerKind::Poll
+        | TriggerKind::FullReconcile
+        | TriggerKind::AppleChanged
+        | TriggerKind::SystemWake => (
+            "Mass deletes blocked by daemon",
+            "A recent background sync blocked mass deletions.",
+        ),
+    }
+}
+
+/// Suppresses the global blocked banner when the active link already displays the targeted
+/// per-link blocked banner for the same link.
+pub(crate) fn should_show_global_blocked_banner(
+    latest_blocked_run: Option<&SyncRunRecord>,
+    route: &Route,
+    blocked_group_id: Option<&str>,
+) -> bool {
+    if latest_blocked_run.is_none() {
+        return false;
+    }
+    !matches!(
+        (route, blocked_group_id),
+        (Route::Link { group_id }, Some(blocked_id)) if group_id == blocked_id
+    )
+}
+
 fn format_debounce(ms: u64) -> String {
     if ms >= 1000 {
         if ms.is_multiple_of(1000) {
@@ -2048,5 +2138,146 @@ fn format_debounce(ms: u64) -> String {
         }
     } else {
         format!("{ms}ms")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use tasktwine_core::model::{GroupSyncReport, SyncReport, TriggerKind};
+    use tasktwine_core::store::SyncRunRecord;
+
+    use crate::state::Route;
+
+    use super::{
+        BlockedSelection, blocked_run_banner_copy, blocked_selection_from_report,
+        should_show_global_blocked_banner,
+    };
+
+    fn make_run(trigger: TriggerKind, deletes_blocked: bool) -> SyncRunRecord {
+        let now = Utc::now();
+        SyncRunRecord {
+            id: Some(1),
+            trigger,
+            started_at: now,
+            finished_at: now,
+            dry_run: false,
+            success: true,
+            created: 0,
+            updated: 0,
+            completed: 0,
+            reopened: 0,
+            deleted: 0,
+            conflicts: 0,
+            skipped: 0,
+            deletes_blocked,
+            elicitation_blocked: false,
+            warnings: Vec::new(),
+            error_message: None,
+        }
+    }
+
+    #[test]
+    fn blocked_run_banner_copy_matches_trigger_and_deduplicates_active_link() {
+        let manual = make_run(TriggerKind::Manual, true);
+        let poll = make_run(TriggerKind::Poll, true);
+        assert_eq!(
+            blocked_run_banner_copy(&manual).0,
+            "Mass deletes blocked by manual sync"
+        );
+        assert_eq!(
+            blocked_run_banner_copy(&poll).0,
+            "Mass deletes blocked by daemon"
+        );
+
+        let personal = Route::Link {
+            group_id: "personal".to_string(),
+        };
+        let work = Route::Link {
+            group_id: "work".to_string(),
+        };
+        assert!(!should_show_global_blocked_banner(
+            Some(&manual),
+            &personal,
+            Some("personal")
+        ));
+        assert!(should_show_global_blocked_banner(
+            Some(&manual),
+            &work,
+            Some("personal")
+        ));
+        assert!(should_show_global_blocked_banner(
+            Some(&poll),
+            &Route::Diagnostics,
+            Some("personal")
+        ));
+        assert!(!should_show_global_blocked_banner(
+            None,
+            &Route::Diagnostics,
+            Some("personal")
+        ));
+    }
+
+    #[test]
+    fn blocked_selection_from_report_scopes_single_group_and_requires_choice_for_multiple() {
+        let now = Utc::now();
+        let unblocked = SyncReport::from_groups(TriggerKind::Manual, now, now, true, Vec::new());
+        assert_eq!(blocked_selection_from_report(&unblocked), None);
+
+        let single_blocked = SyncReport::from_groups(
+            TriggerKind::Manual,
+            now,
+            now,
+            true,
+            vec![
+                GroupSyncReport {
+                    group_id: "personal".to_string(),
+                    deletes_blocked: true,
+                    warnings: vec!["personal warning".to_string()],
+                    ..Default::default()
+                },
+                GroupSyncReport {
+                    group_id: "work".to_string(),
+                    deletes_blocked: false,
+                    warnings: vec!["work warning".to_string()],
+                    ..Default::default()
+                },
+            ],
+        );
+        assert_eq!(
+            blocked_selection_from_report(&single_blocked),
+            Some(BlockedSelection {
+                preselected_group: Some("personal".to_string()),
+                warnings: vec!["personal warning".to_string()],
+            })
+        );
+
+        let multi_blocked = SyncReport::from_groups(
+            TriggerKind::Manual,
+            now,
+            now,
+            false,
+            vec![
+                GroupSyncReport {
+                    group_id: "personal".to_string(),
+                    deletes_blocked: true,
+                    warnings: vec!["personal warning".to_string()],
+                    ..Default::default()
+                },
+                GroupSyncReport {
+                    group_id: "work".to_string(),
+                    deletes_blocked: true,
+                    warnings: vec!["work warning".to_string()],
+                    ..Default::default()
+                },
+            ],
+        );
+        assert_eq!(
+            blocked_selection_from_report(&multi_blocked),
+            Some(BlockedSelection {
+                preselected_group: None,
+                warnings: vec!["personal warning".to_string(), "work warning".to_string()],
+            })
+        );
     }
 }

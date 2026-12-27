@@ -126,6 +126,11 @@ pub fn sync_progress_summary(progress: &SyncProgressState) -> String {
 
 /// Returns filtered task rows honoring collapse state when showing the unfiltered tree, plus the
 /// set of parent task IDs that currently have visible children to toggle.
+///
+/// When filtering or searching is active, collapsing is disabled and the returned expandable set
+/// is empty. Parent links are only recognized for genuine child rows (`depth > 0`) whose parent
+/// exists at a strictly shallower depth, so promoted orphans, self-parents, and cyclic roots never
+/// receive dead or misleading chevrons.
 pub fn visible_task_rows<'a>(
     rows: &'a [TaskRowView],
     filter: TaskFilter,
@@ -133,40 +138,58 @@ pub fn visible_task_rows<'a>(
     collapsed_parents: &HashSet<String>,
 ) -> (Vec<&'a TaskRowView>, HashSet<String>) {
     let filtered = filter_task_rows(rows, filter, query);
-    let parent_by_id: HashMap<&str, Option<&str>> = filtered
+    let allow_collapse = query.trim().is_empty() && filter == TaskFilter::All;
+    if !allow_collapse {
+        return (filtered, HashSet::new());
+    }
+
+    let row_by_id: HashMap<&str, &TaskRowView> = filtered
         .iter()
-        .map(|row| (row.task.id.as_str(), row.task.parent_id.as_deref()))
+        .copied()
+        .map(|row| (row.task.id.as_str(), row))
         .collect();
 
     let mut expandable = HashSet::new();
     for row in &filtered {
-        if let Some(parent_id) = row.task.parent_id.as_deref()
-            && parent_by_id.contains_key(parent_id)
-        {
+        if let Some(parent_id) = effective_parent_id(row, &row_by_id) {
             expandable.insert(parent_id.to_string());
         }
     }
 
-    let allow_collapse = query.trim().is_empty() && filter == TaskFilter::All;
-    if !allow_collapse || collapsed_parents.is_empty() {
+    if collapsed_parents.is_empty() {
         return (filtered, expandable);
     }
 
     let visible = filtered
         .into_iter()
-        .filter(|row| !has_collapsed_ancestor(row, &parent_by_id, collapsed_parents))
+        .filter(|row| !has_collapsed_ancestor(row, &row_by_id, collapsed_parents))
         .collect();
     (visible, expandable)
 }
 
+fn effective_parent_id<'a>(
+    row: &'a TaskRowView,
+    row_by_id: &HashMap<&str, &TaskRowView>,
+) -> Option<&'a str> {
+    if row.depth == 0 {
+        return None;
+    }
+    let parent_id = row.task.parent_id.as_deref()?;
+    if parent_id == row.task.id {
+        return None;
+    }
+    let parent_row = row_by_id.get(parent_id)?;
+    (parent_row.depth < row.depth).then_some(parent_id)
+}
+
 fn has_collapsed_ancestor(
     row: &TaskRowView,
-    parent_by_id: &HashMap<&str, Option<&str>>,
+    row_by_id: &HashMap<&str, &TaskRowView>,
     collapsed_parents: &HashSet<String>,
 ) -> bool {
     let mut visited = HashSet::new();
     visited.insert(row.task.id.as_str());
-    let mut current = row.task.parent_id.as_deref();
+    let mut current = effective_parent_id(row, row_by_id);
     while let Some(parent_id) = current {
         if !visited.insert(parent_id) {
             return false;
@@ -174,7 +197,9 @@ fn has_collapsed_ancestor(
         if collapsed_parents.contains(parent_id) {
             return true;
         }
-        current = parent_by_id.get(parent_id).copied().flatten();
+        current = row_by_id
+            .get(parent_id)
+            .and_then(|parent_row| effective_parent_id(parent_row, row_by_id));
     }
     false
 }
@@ -216,15 +241,6 @@ pub fn render_link_workspace(
 
     let blocked_for_link = (view.state.blocked_group_id.as_deref() == Some(group_id))
         .then(|| view.state.blocked_group_warnings.clone());
-    let dry_run_report = view
-        .state
-        .last_dry_run_report
-        .as_ref()
-        .filter(|_| {
-            view.last_dry_run_group_filter.is_none()
-                || view.last_dry_run_group_filter.as_deref() == Some(group_id)
-        })
-        .cloned();
 
     let edit_group = group_id.to_string();
     let dry_run_group = group_id.to_string();
@@ -413,26 +429,9 @@ pub fn render_link_workspace(
                     .child(warning.clone()),
             )
         })
-        .when_some(view.state.sync_progress.as_ref(), |this, progress| {
-            this.child(render_sync_progress_banner(
-                palette,
-                mono_font.clone(),
-                progress,
-            ))
-        })
         .when_some(blocked_for_link, |this, warnings| {
             this.child(render_link_blocked_banner(
                 palette, group_id, warnings, sync_busy, cx,
-            ))
-        })
-        .when_some(dry_run_report, |this, report| {
-            this.child(render_dry_run_card(
-                palette,
-                mono_font.clone(),
-                &report,
-                view.last_dry_run_group_filter.clone(),
-                sync_busy,
-                cx,
             ))
         })
         .child(match view.state.link_tab {
@@ -483,11 +482,11 @@ fn render_tab_button(
         .child(label)
 }
 
-fn render_sync_progress_banner(
+pub(crate) fn render_sync_progress_banner(
     palette: TaskTwinePalette,
     mono_font: SharedString,
     progress: &SyncProgressState,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let summary = sync_progress_summary(progress);
     let active_detail = progress
         .last_message
@@ -667,7 +666,7 @@ fn render_link_blocked_banner(
         )
 }
 
-fn render_dry_run_card(
+pub(crate) fn render_dry_run_card(
     palette: TaskTwinePalette,
     mono_font: SharedString,
     report: &SyncReport,
@@ -703,17 +702,7 @@ fn render_dry_run_card(
         palette.surface_color()
     };
 
-    let blocked_group_for_dialog = if report.deletes_blocked {
-        report
-            .groups
-            .iter()
-            .find(|g| g.deletes_blocked)
-            .map(|g| g.group_id.clone())
-            .or_else(|| group_filter.clone())
-    } else {
-        None
-    };
-    let allow_warnings = report.warnings.clone();
+    let blocked_selection = crate::workspace::blocked_selection_from_report(report);
     let live_group_filter = group_filter;
 
     div()
@@ -783,9 +772,9 @@ fn render_dry_run_card(
                         .flex_row()
                         .items_center()
                         .gap(px(6.))
-                        .when(report.deletes_blocked, |this| {
-                            let target = blocked_group_for_dialog.clone();
-                            let warns = allow_warnings.clone();
+                        .when_some(blocked_selection, |this, selection| {
+                            let target = selection.preselected_group;
+                            let warns = selection.warnings;
                             this.child(
                                 Button::new("dry-run-allow-mass-delete")
                                     .warning()
@@ -1888,8 +1877,66 @@ mod tests {
         assert!(expandable.contains("c1"));
         assert!(!expandable.contains("p2"));
 
-        let (filtered, _) = visible_task_rows(&rows, TaskFilter::All, "g1", &collapsed);
+        let (filtered, filtered_expandable) =
+            visible_task_rows(&rows, TaskFilter::All, "g1", &collapsed);
         let filtered_ids: Vec<&str> = filtered.iter().map(|r| r.task.id.as_str()).collect();
         assert_eq!(filtered_ids, vec!["p1", "c1", "g1"]);
+        assert!(filtered_expandable.is_empty());
+    }
+
+    #[test]
+    fn visible_task_rows_hides_chevrons_when_filtered_or_searched() {
+        let mut parent = make_row("p1", None, 0);
+        parent.subtask_count = 1;
+        let child = make_row("c1", Some("p1"), 1);
+        let rows = vec![parent, child];
+        let mut collapsed = HashSet::new();
+        collapsed.insert("p1".to_string());
+
+        let (open_rows, open_expandable) =
+            visible_task_rows(&rows, TaskFilter::Open, "", &collapsed);
+        assert_eq!(
+            open_rows
+                .iter()
+                .map(|r| r.task.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p1", "c1"]
+        );
+        assert!(open_expandable.is_empty());
+
+        let (search_rows, search_expandable) =
+            visible_task_rows(&rows, TaskFilter::All, "c1", &collapsed);
+        assert_eq!(
+            search_rows
+                .iter()
+                .map(|r| r.task.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p1", "c1"]
+        );
+        assert!(search_expandable.is_empty());
+    }
+
+    #[test]
+    fn visible_task_rows_ignores_self_parents_and_promoted_cyclic_roots() {
+        let rows = vec![
+            make_row("self-root", Some("self-root"), 0),
+            make_row("self-deep", Some("self-deep"), 1),
+            make_row("cyc-a", Some("cyc-b"), 0),
+            make_row("cyc-b", Some("cyc-a"), 0),
+        ];
+        let collapsed: HashSet<String> = ["self-root", "self-deep", "cyc-a", "cyc-b"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+
+        let (visible, expandable) = visible_task_rows(&rows, TaskFilter::All, "", &collapsed);
+        assert_eq!(
+            visible
+                .iter()
+                .map(|r| r.task.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["self-root", "self-deep", "cyc-a", "cyc-b"]
+        );
+        assert!(expandable.is_empty());
     }
 }
