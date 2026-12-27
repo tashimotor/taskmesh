@@ -2,6 +2,8 @@
 
 pub mod dashboard;
 pub mod lock;
+pub mod manage;
 pub mod paths;
 pub mod platform;
+pub mod service;
 pub mod tasks;

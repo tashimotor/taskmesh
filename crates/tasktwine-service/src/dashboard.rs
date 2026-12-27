@@ -6,16 +6,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use tasktwine_core::auth::{FileTokenStore, TokenStore};
-use tasktwine_core::config::{
-    AppConfig, DeletePolicy, GroupEndpoint, SubtasksSqliteMode, SyncConfig, SyncGroupConfig,
-    TokenStoreKind,
-};
+use tasktwine_core::auth::TokenStore;
+use tasktwine_core::config::{AppConfig, SubtasksSqliteMode, SyncConfig, TokenStoreKind};
 use tasktwine_core::error::Result;
 use tasktwine_core::provider::ProviderKind;
 use tasktwine_core::store::{StateStore, SyncRunRecord};
 use tasktwine_provider_google::resolve_client_credentials;
 
+use crate::manage::{
+    format_endpoint_label, is_same_kind_directional_delete_warning, select_token_store,
+};
 use crate::paths::AppPaths;
 use crate::platform::{
     self, PlatformCapabilities, RemindersAccessState, ServiceStatusInfo, SubtasksProbeState,
@@ -138,13 +138,6 @@ pub fn refresh_live_state(
         service_status: &platform::service_status,
     };
     build_snapshot(paths, explicit_config, runs_limit, Some(previous), &deps)
-}
-
-fn select_token_store(kind: TokenStoreKind, data_dir: &Path) -> Result<Arc<dyn TokenStore>> {
-    match kind {
-        TokenStoreKind::Keychain => platform::create_system_token_store(),
-        TokenStoreKind::File => Ok(Arc::new(FileTokenStore::new(data_dir.join("secrets")))),
-    }
 }
 
 fn build_snapshot(
@@ -388,41 +381,6 @@ fn map_service_status(result: Result<ServiceStatusInfo>) -> ServiceSnapshot {
         Ok(_) => ServiceSnapshot::Unavailable,
         Err(err) => ServiceSnapshot::Error(err.to_string()),
     }
-}
-
-fn format_endpoint_label(ep: &GroupEndpoint) -> String {
-    format!("{} [{}]", ep.provider_instance_id(), ep.list)
-}
-
-fn is_same_kind_directional_delete_warning(
-    group: &SyncGroupConfig,
-    delete_policy: DeletePolicy,
-) -> Option<String> {
-    let policy_label = match delete_policy {
-        DeletePolicy::GoogleToApple => "google_to_apple",
-        DeletePolicy::AppleToGoogle => "apple_to_google",
-        DeletePolicy::TwoWay | DeletePolicy::NoDelete => return None,
-    };
-
-    let has_google = group
-        .endpoints
-        .iter()
-        .any(|ep| ep.provider == ProviderKind::Google);
-    let has_apple = group
-        .endpoints
-        .iter()
-        .any(|ep| ep.provider == ProviderKind::Apple);
-
-    let kind_label = match (has_google, has_apple) {
-        (true, false) => "Google",
-        (false, true) => "Apple",
-        _ => return None,
-    };
-
-    Some(format!(
-        "group '{}' links only {kind_label} endpoints while sync.delete_policy = '{policy_label}'; directional delete policies apply across Google and Apple providers (consider 'two_way' or 'no_delete')",
-        group.id
-    ))
 }
 
 /// Formats a compact human-readable age relative to `now`.
