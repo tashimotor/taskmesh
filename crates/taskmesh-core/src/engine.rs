@@ -1074,41 +1074,93 @@ impl SyncEngine {
                                     canonical.completed,
                                 )
                                 .await?;
-                            target_remote_ids.insert(
-                                (ep.index, canonical_id.clone()),
-                                created.remote_id.clone(),
-                            );
+                            let remote_task_id = created.remote_id;
+                            let remote_parent = created.remote_parent_id;
+                            let mut last_modified = created.modified_at;
+                            target_remote_ids
+                                .insert((ep.index, canonical_id.clone()), remote_task_id.clone());
                             remote_to_canonical.insert(
                                 (
                                     ep.provider_id.clone(),
                                     ep.list_id.clone(),
-                                    created.remote_id.clone(),
+                                    remote_task_id.clone(),
                                 ),
                                 canonical_id.clone(),
                             );
                             let returned_parent = resolve_parent_id(
                                 ep,
-                                created.remote_parent_id.as_deref(),
+                                remote_parent.as_deref(),
                                 remote_to_canonical,
                             );
-                            let hash = expected_projection_hash(
+                            let initial_hash = expected_projection_hash(
                                 canonical,
                                 created.recurrence.as_ref(),
                                 returned_parent.as_deref(),
                                 ep,
-                                canonical.completed,
+                                created.completed,
                             );
+                            // Persist the initial binding with created.completed before calling
+                            // set_completed so a transient failure cannot duplicate the task or
+                            // revert completion on the source endpoint on the next cycle.
                             self.store.upsert_binding(&ProviderBinding {
                                 group_id: group.id.clone(),
                                 canonical_id: canonical_id.clone(),
                                 provider_id: ep.provider_id.clone(),
                                 list_id: ep.list_id.clone(),
-                                remote_task_id: created.remote_id,
-                                remote_parent_id: created.remote_parent_id,
-                                content_hash: Some(hash),
-                                remote_modified_at: created.modified_at,
+                                remote_task_id: remote_task_id.clone(),
+                                remote_parent_id: remote_parent.clone(),
+                                content_hash: Some(initial_hash),
+                                remote_modified_at: last_modified,
                                 last_synced_at: Some(Utc::now()),
                             })?;
+
+                            if created.completed != canonical.completed {
+                                let reopen_blocked =
+                                    created.completed && !canonical.completed && !ep.caps.reopen;
+                                if reopen_blocked {
+                                    report.skipped += 1;
+                                    let message = format!(
+                                        "provider '{}' does not support reopening completed task '{}'",
+                                        ep.provider_id, canonical_id
+                                    );
+                                    report.warnings.push(message.clone());
+                                    self.emit(
+                                        report,
+                                        SyncEvent::Warning {
+                                            group_id: group.id.clone(),
+                                            message,
+                                        },
+                                    );
+                                } else {
+                                    let completed_remote = ep
+                                        .provider
+                                        .set_completed(
+                                            &ep.list_id,
+                                            &remote_task_id,
+                                            canonical.completed,
+                                        )
+                                        .await?;
+                                    last_modified = completed_remote.modified_at.or(last_modified);
+                                    let final_hash = expected_projection_hash(
+                                        canonical,
+                                        created.recurrence.as_ref(),
+                                        returned_parent.as_deref(),
+                                        ep,
+                                        canonical.completed,
+                                    );
+                                    self.store.upsert_binding(&ProviderBinding {
+                                        group_id: group.id.clone(),
+                                        canonical_id: canonical_id.clone(),
+                                        provider_id: ep.provider_id.clone(),
+                                        list_id: ep.list_id.clone(),
+                                        remote_task_id,
+                                        remote_parent_id: remote_parent,
+                                        content_hash: Some(final_hash),
+                                        remote_modified_at: last_modified,
+                                        last_synced_at: Some(Utc::now()),
+                                    })?;
+                                }
+                            }
                         }
                         report.created += 1;
                         self.emit(

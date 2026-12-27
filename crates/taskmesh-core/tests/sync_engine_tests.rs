@@ -67,6 +67,7 @@ struct MockState {
     not_found_on_missing_get: bool,
     fail_set_completed: bool,
     drop_parent_on_write: bool,
+    create_ignores_completed: bool,
 }
 
 #[derive(Clone)]
@@ -94,6 +95,7 @@ impl MockProvider {
                 not_found_on_missing_get: false,
                 fail_set_completed: false,
                 drop_parent_on_write: false,
+                create_ignores_completed: false,
             })),
         }
     }
@@ -173,6 +175,11 @@ impl MockProvider {
     fn set_drop_parent_on_write(&self, enabled: bool) {
         let mut s = self.state.lock().unwrap();
         s.drop_parent_on_write = enabled;
+    }
+
+    fn set_create_ignores_completed(&self, enabled: bool) {
+        let mut s = self.state.lock().unwrap();
+        s.create_ignores_completed = enabled;
     }
 
     fn replace_list(&self, old_id: &str, new_id: &str, title: &str, is_default: bool) {
@@ -317,13 +324,18 @@ impl TaskProvider for MockProvider {
                 }
             }
         };
+        let (created_completed, created_completed_at) = if s.create_ignores_completed {
+            (false, None)
+        } else {
+            (task.completed, task.completed_at)
+        };
         let remote = RemoteTask {
             remote_id: remote_id.clone(),
             list_id: list_id.to_string(),
             title: task.title.clone(),
             notes: task.notes.clone(),
-            completed: task.completed,
-            completed_at: task.completed_at,
+            completed: created_completed,
+            completed_at: created_completed_at,
             schedule: stored_schedule,
             deadline_date: matches!(self.kind, ProviderKind::Google)
                 .then_some(task.deadline_date)
@@ -2571,4 +2583,188 @@ async fn incremental_sync_fetches_completed_task_on_demand_when_other_endpoint_r
             .unwrap()
             .completed
     );
+}
+
+#[tokio::test]
+async fn completed_task_created_on_provider_that_creates_open_calls_set_completed_and_converges() {
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+    google.set_create_ignores_completed(true);
+
+    let timed_schedule = TaskSchedule::Timed {
+        date: NaiveDate::from_ymd_opt(2026, 12, 28).unwrap(),
+        time: NaiveTime::from_hms_opt(10, 30, 0).unwrap(),
+        timezone: "Europe/Moscow".to_string(),
+    };
+    let all_day_schedule = TaskSchedule::AllDay {
+        date: NaiveDate::from_ymd_opt(2026, 12, 29).unwrap(),
+    };
+
+    let mut open_timed = make_remote("list-apple", "a-open-timed", "Open timed");
+    open_timed.schedule = timed_schedule.clone();
+    apple.insert_task(open_timed);
+
+    let mut open_all_day = make_remote("list-apple", "a-open-allday", "Open all day");
+    open_all_day.schedule = all_day_schedule.clone();
+    apple.insert_task(open_all_day);
+
+    apple.insert_task(make_remote(
+        "list-apple",
+        "a-open-unsched",
+        "Open unscheduled",
+    ));
+
+    let mut done_timed = make_remote("list-apple", "a-done-timed", "Done timed");
+    done_timed.schedule = timed_schedule.clone();
+    done_timed.completed = true;
+    done_timed.completed_at = Some(ts(1_800_000_100));
+    apple.insert_task(done_timed);
+
+    let mut done_unsched = make_remote("list-apple", "a-done-unsched", "Done unscheduled");
+    done_unsched.completed = true;
+    done_unsched.completed_at = Some(ts(1_800_000_101));
+    apple.insert_task(done_unsched);
+
+    let r1 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r1.created, 5);
+    assert_eq!(r1.completed, 0);
+
+    let g_tasks = google.tasks_in_list("~default");
+    assert_eq!(g_tasks.len(), 5);
+    assert_eq!(g_tasks.iter().filter(|t| t.completed).count(), 2);
+    assert_eq!(g_tasks.iter().filter(|t| !t.completed).count(), 3);
+
+    let find_g = |title: &str| {
+        g_tasks
+            .iter()
+            .find(|t| t.title == title)
+            .unwrap_or_else(|| panic!("missing Google task '{title}'"))
+    };
+    assert_eq!(find_g("Open timed").schedule, timed_schedule);
+    assert_eq!(find_g("Open all day").schedule, all_day_schedule);
+    assert_eq!(
+        find_g("Open unscheduled").schedule,
+        TaskSchedule::Unscheduled
+    );
+    assert!(find_g("Done timed").completed);
+    assert_eq!(find_g("Done timed").schedule, timed_schedule);
+    assert!(find_g("Done unscheduled").completed);
+    assert_eq!(
+        find_g("Done unscheduled").schedule,
+        TaskSchedule::Unscheduled
+    );
+
+    let expected_completed_ids: HashSet<String> = g_tasks
+        .iter()
+        .filter(|t| t.completed)
+        .map(|t| t.remote_id.clone())
+        .collect();
+    let set_completed_ids: HashSet<String> = google
+        .take_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            ProviderCall::SetCompleted {
+                remote_task_id,
+                completed: true,
+                ..
+            } => Some(remote_task_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(set_completed_ids, expected_completed_ids);
+
+    let r2 = engine.sync(default_opts()).await.unwrap();
+    let r3 = engine
+        .sync(SyncOptions {
+            force_full: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for report in [r2, r3] {
+        assert_eq!(report.created, 0);
+        assert_eq!(report.updated, 0);
+        assert_eq!(report.completed, 0);
+        assert_eq!(report.reopened, 0);
+        assert_eq!(report.deleted, 0);
+        assert_eq!(report.conflicts, 0);
+    }
+    assert!(
+        apple
+            .get_stored_task("list-apple", "a-done-timed")
+            .unwrap()
+            .completed
+    );
+    assert!(
+        apple
+            .get_stored_task("list-apple", "a-done-unsched")
+            .unwrap()
+            .completed
+    );
+}
+
+#[tokio::test]
+async fn partial_failure_of_set_completed_after_create_recovers_without_duplicate_or_reopen() {
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+    google.set_create_ignores_completed(true);
+    google.set_fail_set_completed(true);
+
+    let mut done = make_remote("list-apple", "a-done", "Completed reminder");
+    done.completed = true;
+    done.completed_at = Some(ts(1_800_000_200));
+    apple.insert_task(done);
+
+    assert!(engine.sync(default_opts()).await.is_err());
+
+    google.set_fail_set_completed(false);
+    google.clear_calls();
+
+    let r2 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r2.created, 0);
+    assert_eq!(r2.updated, 0);
+    assert_eq!(r2.completed, 1);
+    assert_eq!(r2.reopened, 0);
+
+    let g_calls = google.take_calls();
+    assert!(
+        g_calls
+            .iter()
+            .all(|c| !matches!(c, ProviderCall::CreateTask { .. })),
+        "recovery must not duplicate task: {g_calls:?}"
+    );
+    assert_eq!(
+        g_calls
+            .iter()
+            .filter(|c| matches!(
+                c,
+                ProviderCall::SetCompleted {
+                    completed: true,
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+
+    let g_tasks = google.tasks_in_list("~default");
+    assert_eq!(g_tasks.len(), 1);
+    assert!(g_tasks[0].completed);
+    let a_tasks = apple.tasks_in_list("list-apple");
+    assert_eq!(a_tasks.len(), 1);
+    assert!(a_tasks[0].completed);
+
+    let r3 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r3.created, 0);
+    assert_eq!(r3.updated, 0);
+    assert_eq!(r3.completed, 0);
+    assert_eq!(r3.reopened, 0);
+    assert_eq!(r3.deleted, 0);
+    assert_eq!(r3.conflicts, 0);
 }
