@@ -9,8 +9,17 @@
 </head>
 <body>
   <header class="site-header">
-    <div class="header-inner">
-      <a class="brand" href="./">TaskTwine</a>
+    <div class="header-inner header-inner--doc">
+      <div class="brand-group">
+        <a class="brand" href="./">
+          <svg class="brand-mark" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M3 14c3.5 0 3.5-8 7-8s3.5 8 7 8"/>
+            <path d="M3 6c3.5 0 3.5 8 7 8s3.5-8 7-8" opacity="0.55"/>
+          </svg>
+          <span>TaskTwine</span>
+        </a>
+        <span class="brand-badge">macOS · Rust</span>
+      </div>
       <nav class="site-nav" aria-label="Primary">
         <a href="./">Home</a>
         <a href="./privacy.html" aria-current="page">Privacy Policy</a>
@@ -20,17 +29,17 @@
     </div>
   </header>
 
-  <main class="page-main">
+  <main class="page-main page-main--doc">
     <div class="doc-header">
       <h1>Privacy policy</h1>
       <p class="doc-meta">Effective date: December 27, 2026</p>
     </div>
 
-    <p>
+    <p class="doc-lead">
       TaskTwine runs locally on your Mac as a command-line tool and optional LaunchAgent daemon. The developer operates no backend servers, collects no analytics or telemetry, and shares no user data with third parties.
     </p>
 
-    <section aria-labelledby="google-data-heading">
+    <section class="doc-section" aria-labelledby="google-data-heading">
       <h2 id="google-data-heading">Google Tasks data access</h2>
       <p>
         TaskTwine requests the Google OAuth 2.0 scope <code>https://www.googleapis.com/auth/tasks</code> via Authorization Code Flow with PKCE (<code>S256</code>) against <code>https://accounts.google.com/o/oauth2/v2/auth</code> and <code>https://oauth2.googleapis.com/token</code>. It communicates directly from your Mac with the configured Google Tasks MCP endpoint (by default <code>https://tasksmcp.googleapis.com/mcp/v1</code>).
@@ -40,14 +49,14 @@
       </p>
     </section>
 
-    <section aria-labelledby="apple-data-heading">
+    <section class="doc-section" aria-labelledby="apple-data-heading">
       <h2 id="apple-data-heading">Apple Reminders access</h2>
       <p>
         On macOS, TaskTwine reads and updates your local Apple Reminders lists through EventKit after you grant system permission. When <code>providers.apple.subtasks_sqlite</code> is set to <code>auto</code> (the default) or <code>required</code>, TaskTwine can also open Apple Reminders CoreData files matching <code>Data-*.sqlite</code> under <code>~/Library/Group Containers/group.com.apple.reminders/Container_v1/Stores</code> in read-only mode to read subtask parent links. Setting <code>subtasks_sqlite = "off"</code> disables that SQLite read.
       </p>
     </section>
 
-    <section aria-labelledby="local-storage-heading">
+    <section class="doc-section" aria-labelledby="local-storage-heading">
       <h2 id="local-storage-heading">Local storage and logs</h2>
       <ul>
         <li><strong>OAuth credentials and tokens</strong>: TaskTwine stores credentials and tokens per Google account profile in the macOS Keychain under service <code>io.github.tashimotor.tasktwine</code>, or in <code>0600</code> files under <code>~/Library/Application Support/tasktwine/secrets</code> on macOS when <code>security.token_store = "file"</code>.</li>
@@ -56,7 +65,7 @@
       </ul>
     </section>
 
-    <section aria-labelledby="revocation-heading">
+    <section class="doc-section" aria-labelledby="revocation-heading">
       <h2 id="revocation-heading">Revoking access and deleting data</h2>
       <ul>
         <li>Run <code>tasktwine auth logout</code> (or <code>tasktwine auth logout --account &lt;account&gt;</code> for a named profile) to delete only the stored OAuth token (<code>google_oauth_token:&lt;account&gt;</code>). Imported OAuth client credentials (<code>google_oauth_client:&lt;account&gt;</code>) remain stored.</li>
@@ -67,7 +76,7 @@
       </ul>
     </section>
 
-    <section aria-labelledby="contact-heading">
+    <section class="doc-section" aria-labelledby="contact-heading">
       <h2 id="contact-heading">Changes and contact</h2>
       <p>
         Updates to this policy appear on this page and in the GitHub repository with an updated effective date. Questions or privacy reports can be submitted through <a href="https://github.com/tashimotor/tasktwine/issues">GitHub Issues</a>.
@@ -76,8 +85,8 @@
   </main>
 
   <footer class="site-footer">
-    <div class="footer-inner">
-      <span>TaskTwine is dual-licensed under MIT OR Apache-2.0.</span>
+    <div class="footer-inner footer-inner--doc">
+      <span>TaskTwine · MIT OR Apache-2.0</span>
       <div class="footer-links">
         <a href="./">Home</a>
         <a href="./terms.html">Terms of Service</a>

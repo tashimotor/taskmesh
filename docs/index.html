@@ -10,7 +10,16 @@
 <body>
   <header class="site-header">
     <div class="header-inner">
-      <a class="brand" href="./">TaskTwine</a>
+      <div class="brand-group">
+        <a class="brand" href="./">
+          <svg class="brand-mark" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M3 14c3.5 0 3.5-8 7-8s3.5 8 7 8"/>
+            <path d="M3 6c3.5 0 3.5 8 7 8s3.5-8 7-8" opacity="0.55"/>
+          </svg>
+          <span>TaskTwine</span>
+        </a>
+        <span class="brand-badge">macOS · Rust</span>
+      </div>
       <nav class="site-nav" aria-label="Primary">
         <a href="./" aria-current="page">Home</a>
         <a href="./privacy.html">Privacy Policy</a>
@@ -22,9 +31,14 @@
 
   <main class="page-main">
     <div class="hero">
+      <div class="eyebrow">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span>Local-first · EventKit + Google Tasks MCP · No cloud relay</span>
+      </div>
       <h1>TaskTwine</h1>
+      <p class="hero-tagline">Bidirectional sync between Google Tasks and Apple Reminders on macOS.</p>
       <p class="lead">
-        TaskTwine is a native macOS command-line tool and background daemon written in Rust that synchronizes tasks bidirectionally between Google Tasks and Apple Reminders. It connects directly from your Mac to the official Google Tasks MCP server at <code>https://tasksmcp.googleapis.com/mcp/v1</code> and to Apple Reminders through EventKit.
+        TaskTwine is a native macOS command-line tool and background daemon written in Rust. It connects directly from your Mac to the official Google Tasks MCP server at <code>https://tasksmcp.googleapis.com/mcp/v1</code> and to Apple Reminders through EventKit.
       </p>
       <div class="actions">
         <a class="button button-primary" href="https://github.com/tashimotor/tasktwine">View source on GitHub</a>
@@ -33,41 +47,232 @@
       </div>
     </div>
 
+    <section class="preview-section" aria-label="Workspace preview">
+      <div class="gpui-window" role="img" aria-label="Preview of a desktop workspace interface showing synced Google Tasks and Apple Reminders accounts, sync links, tasks, and daemon status">
+        <div class="gpui-titlebar">
+          <div class="window-controls" aria-hidden="true">
+            <span class="window-dot"></span>
+            <span class="window-dot"></span>
+            <span class="window-dot"></span>
+          </div>
+          <span class="window-title">TaskTwine — Workspace</span>
+          <span class="window-status">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span>Daemon running · 2m ago</span>
+          </span>
+        </div>
+
+        <div class="gpui-body">
+          <aside class="gpui-sidebar" aria-hidden="true">
+            <div class="sidebar-group">
+              <div class="sidebar-heading">Accounts</div>
+              <div class="sidebar-item">
+                <span class="sidebar-item-label">google:personal</span>
+                <span class="sidebar-meta sidebar-meta--ok">ok</span>
+              </div>
+              <div class="sidebar-item">
+                <span class="sidebar-item-label">google:work</span>
+                <span class="sidebar-meta sidebar-meta--ok">ok</span>
+              </div>
+              <div class="sidebar-item">
+                <span class="sidebar-item-label">apple:reminders</span>
+                <span class="sidebar-meta">3 db</span>
+              </div>
+            </div>
+
+            <div class="sidebar-group">
+              <div class="sidebar-heading">Sync links</div>
+              <div class="sidebar-item is-active">
+                <span class="sidebar-item-label">personal</span>
+                <span class="sidebar-meta">2 lists</span>
+              </div>
+              <div class="sidebar-item">
+                <span class="sidebar-item-label">work</span>
+                <span class="sidebar-meta">scheduled</span>
+              </div>
+              <div class="sidebar-item">
+                <span class="sidebar-item-label">shared</span>
+                <span class="sidebar-meta">2 google</span>
+              </div>
+            </div>
+          </aside>
+
+          <div class="gpui-pane" aria-hidden="true">
+            <div class="gpui-tabs">
+              <div class="tab-list">
+                <span class="gpui-tab is-active">personal · Link</span>
+                <span class="gpui-tab">Sync Runs</span>
+              </div>
+              <div class="pane-actions">
+                <span class="chip-button">Dry run</span>
+                <span class="chip-button chip-button--primary">Sync now</span>
+              </div>
+            </div>
+
+            <div class="gpui-meta">
+              <span class="meta-pair">google:personal [~default] ↔ apple [Personal]</span>
+              <span>conflict: newest_wins</span>
+              <span>snooze: reschedule</span>
+            </div>
+
+            <ul class="gpui-task-list">
+              <li class="gpui-task-row">
+                <span class="task-check">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" width="14" height="14">
+                    <rect x="2" y="2" width="12" height="12" rx="3"/>
+                  </svg>
+                </span>
+                <span class="task-title">Renew domain DNS records and verify TLS</span>
+                <span class="task-chip">Today 14:30</span>
+                <span class="task-badge task-badge--ok">Synced</span>
+              </li>
+              <li class="gpui-task-row">
+                <span class="task-check">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" width="14" height="14">
+                    <rect x="2" y="2" width="12" height="12" rx="3"/>
+                  </svg>
+                </span>
+                <span class="task-title">Review quarterly home budget notes</span>
+                <span class="task-chip task-chip--accent">Snoozed 16:00</span>
+                <span class="task-badge">2 subtasks</span>
+              </li>
+              <li class="gpui-task-row">
+                <span class="task-check">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" width="14" height="14">
+                    <rect x="2" y="2" width="12" height="12" rx="3"/>
+                  </svg>
+                </span>
+                <span class="task-title">Water plants and check deliveries</span>
+                <span class="task-chip">Weekly · Mon</span>
+                <span class="task-badge task-badge--ok">Synced</span>
+              </li>
+              <li class="gpui-task-row">
+                <span class="task-check task-check--done">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" width="14" height="14">
+                    <rect x="2" y="2" width="12" height="12" rx="3"/>
+                    <path d="M5 8.2l2 2 4-4.2" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                </span>
+                <span class="task-title task-title--done">Submit quarterly tax confirmation</span>
+                <span class="task-chip">Done</span>
+                <span class="task-badge">Completed</span>
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="gpui-statusbar" aria-hidden="true">
+          <div class="statusbar-group">
+            <span class="statusbar-ok">
+              <span class="status-dot"></span>
+              <span>LaunchAgent active</span>
+            </span>
+            <span class="statusbar-sep">·</span>
+            <span>SQLite v2</span>
+            <span class="statusbar-sep">·</span>
+            <span>macOS Keychain</span>
+          </div>
+          <div class="statusbar-group">
+            <span>Poll 3m</span>
+            <span class="statusbar-sep">·</span>
+            <span>Debounce 1.5s</span>
+            <span class="statusbar-sep">·</span>
+            <kbd>⌘K</kbd>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section aria-labelledby="capabilities-heading">
-      <h2 id="capabilities-heading">Synchronization capabilities</h2>
-      <ul>
-        <li><strong>Multi-account Google support</strong>: Named profiles under <code>[providers.google.accounts.&lt;name&gt;]</code> isolate OAuth tokens and optional endpoint or client secret overrides across sync groups.</li>
-        <li><strong>Exact due times and native notifications</strong>: Timed Google Tasks map to Apple Reminders due components and absolute EventKit alarms so macOS delivers native notifications.</li>
-        <li><strong>Snooze rescheduling</strong>: When a reminder alarm is snoozed past its due timestamp, TaskTwine propagates the new schedule back to Google Tasks under <code>snooze_sync_mode = "reschedule"</code>, or keeps the snooze local with <code>"local_only"</code>.</li>
-        <li><strong>Full sync by default</strong>: New sync links synchronize timed, all-day, undated, and completed tasks in every direction. Optional per-group <code>only_scheduled</code> and <code>include_completed</code> filters narrow scope when needed, while incremental runs check changes and scheduled full runs reconcile all linked endpoints.</li>
-        <li><strong>Optional subtask discovery</strong>: When EventKit omits parent relationships, TaskTwine can open Apple Reminders <code>Data-*.sqlite</code> stores in read-only mode to read subtask links, controlled by <code>providers.apple.subtasks_sqlite</code> (<code>auto</code>, <code>off</code>, or <code>required</code>).</li>
-        <li><strong>Reactive macOS daemon</strong>: A LaunchAgent managed by <code>tasktwine service</code> combines periodic polling with EventKit change and system wake notifications.</li>
-      </ul>
+      <div class="section-header">
+        <span class="section-kicker">Capabilities</span>
+        <h2 id="capabilities-heading">Synchronization capabilities</h2>
+      </div>
+      <div class="widget-grid">
+        <article class="widget-card">
+          <span class="widget-label">Multi-account</span>
+          <h3>Multiple Google profiles</h3>
+          <p>Named profiles under <code>[providers.google.accounts.&lt;name&gt;]</code> isolate OAuth tokens and optional endpoint or client secret overrides across sync groups.</p>
+        </article>
+        <article class="widget-card">
+          <span class="widget-label">Native alerts</span>
+          <h3>Exact due times and notifications</h3>
+          <p>Timed Google Tasks map to Apple Reminders due components and absolute EventKit alarms so macOS delivers native notifications.</p>
+        </article>
+        <article class="widget-card">
+          <span class="widget-label">Snooze sync</span>
+          <h3>Snooze rescheduling</h3>
+          <p>When a reminder alarm is snoozed past its due timestamp, TaskTwine propagates the new schedule back to Google Tasks under <code>snooze_sync_mode = "reschedule"</code>, or keeps the snooze local with <code>"local_only"</code>.</p>
+        </article>
+        <article class="widget-card">
+          <span class="widget-label">Default scope</span>
+          <h3>Full sync by default</h3>
+          <p>New sync links synchronize timed, all-day, undated, and completed tasks in every direction. Optional per-group <code>only_scheduled</code> and <code>include_completed</code> filters narrow scope when needed, while incremental runs check changes and scheduled full runs reconcile all linked endpoints.</p>
+        </article>
+        <article class="widget-card">
+          <span class="widget-label">Subtasks</span>
+          <h3>Optional subtask discovery</h3>
+          <p>When EventKit omits parent relationships, TaskTwine can open Apple Reminders <code>Data-*.sqlite</code> stores in read-only mode to read subtask links, controlled by <code>providers.apple.subtasks_sqlite</code> (<code>auto</code>, <code>off</code>, or <code>required</code>).</p>
+        </article>
+        <article class="widget-card">
+          <span class="widget-label">Daemon</span>
+          <h3>Reactive macOS service</h3>
+          <p>A LaunchAgent managed by <code>tasktwine service</code> combines periodic polling with EventKit change and system wake notifications.</p>
+        </article>
+      </div>
     </section>
 
-    <section aria-labelledby="storage-heading">
-      <h2 id="storage-heading">Local storage and privacy</h2>
-      <p>
-        TaskTwine runs entirely on your Mac with no developer-hosted servers, analytics, or telemetry. OAuth tokens and imported OAuth client credentials live in the macOS Keychain under service <code>io.github.tashimotor.tasktwine</code>, or in <code>0600</code> files when you select <code>security.token_store = "file"</code>. Task sync snapshots, canonical tasks, provider bindings, and run summaries live in a local SQLite database (<code>state.sqlite3</code>).
-      </p>
-      <p>
-        Google OAuth uses PKCE (<code>S256</code>) with the <code>https://www.googleapis.com/auth/tasks</code> scope so TaskTwine can read and update the Google Tasks lists bound in your sync groups. TaskTwine redacts access tokens, refresh tokens, authorization codes, and client secrets from <code>Debug</code> output and logs.
-      </p>
-    </section>
+    <div class="split-panels">
+      <section class="panel" aria-labelledby="storage-heading">
+        <div class="panel-header">
+          <span class="section-kicker">Security</span>
+          <h2 id="storage-heading">Local storage and privacy</h2>
+        </div>
+        <p>
+          TaskTwine runs entirely on your Mac with no developer-hosted servers, analytics, or telemetry. OAuth tokens and imported OAuth client credentials live in the macOS Keychain under service <code>io.github.tashimotor.tasktwine</code>, or in <code>0600</code> files when you select <code>security.token_store = "file"</code>. Task sync snapshots, canonical tasks, provider bindings, and run summaries live in a local SQLite database (<code>state.sqlite3</code>).
+        </p>
+        <p>
+          Google OAuth uses PKCE (<code>S256</code>) with the <code>https://www.googleapis.com/auth/tasks</code> scope so TaskTwine can read and update the Google Tasks lists bound in your sync groups. TaskTwine redacts access tokens, refresh tokens, authorization codes, and client secrets from <code>Debug</code> output and logs.
+        </p>
+      </section>
 
-    <section class="panel" aria-labelledby="docs-heading">
-      <h2 id="docs-heading">Documentation, license, and policies</h2>
-      <ul class="link-list">
-        <li><a href="./privacy.html">Privacy Policy</a> covers Google Tasks data access, local Keychain and SQLite storage, and revocation steps.</li>
-        <li><a href="./terms.html">Terms of Service</a> covers the MIT OR Apache-2.0 license terms, user responsibilities, and third-party API terms.</li>
-        <li>The <a href="https://github.com/tashimotor/tasktwine">GitHub repository</a> hosts the Rust workspace source code, configuration reference, and build scripts under the MIT OR Apache-2.0 license.</li>
-      </ul>
-    </section>
+      <section class="panel" aria-labelledby="docs-heading">
+        <div class="panel-header">
+          <span class="section-kicker">Install &amp; links</span>
+          <h2 id="docs-heading">Quick start and policies</h2>
+        </div>
+        <pre class="code-block"><code><span class="code-comment"># Build and install on macOS</span>
+git clone https://github.com/tashimotor/tasktwine.git
+cd tasktwine
+./scripts/build-macos.sh --install
+tasktwine</code></pre>
+        <ul class="link-list">
+          <li>
+            <a class="link-row" href="./privacy.html">
+              <span class="link-row-title">Privacy Policy</span>
+              <span class="link-row-meta">privacy.html</span>
+            </a>
+          </li>
+          <li>
+            <a class="link-row" href="./terms.html">
+              <span class="link-row-title">Terms of Service</span>
+              <span class="link-row-meta">terms.html</span>
+            </a>
+          </li>
+          <li>
+            <a class="link-row" href="https://github.com/tashimotor/tasktwine">
+              <span class="link-row-title">GitHub repository</span>
+              <span class="link-row-meta">MIT OR Apache-2.0</span>
+            </a>
+          </li>
+        </ul>
+      </section>
+    </div>
   </main>
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <span>TaskTwine is dual-licensed under MIT OR Apache-2.0.</span>
+      <span>TaskTwine · MIT OR Apache-2.0</span>
       <div class="footer-links">
         <a href="./privacy.html">Privacy Policy</a>
         <a href="./terms.html">Terms of Service</a>
