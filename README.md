@@ -1,61 +1,169 @@
-# TaskMesh
+<div align="center">
 
-TaskMesh is a Cargo workspace in Rust (edition 2024) that synchronizes tasks bidirectionally across Google Tasks (`https://tasksmcp.googleapis.com/mcp/v1`) and Apple Reminders on macOS. Sync groups support any-to-any pairings, including same-provider lists and groups with more than two endpoints.
+<h1>TaskMesh</h1>
+
+<p>
+  Bidirectional sync between Google Tasks and Apple Reminders on macOS.<br>
+  Keep due times, native alerts, snoozes, repeating schedules, and multiple Google accounts aligned directly from your Mac.
+</p>
+
+<p>
+  <a href="#macos-permissions"><img src="https://img.shields.io/badge/macOS-EventKit%20%2B%20Keychain-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS"></a>
+  <a href="AGENTS.md"><img src="https://img.shields.io/badge/Rust-2024%20Edition-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024 Edition"></a>
+  <a href="https://github.com/tashimotor/taskmesh/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/tashimotor/taskmesh/ci.yml?branch=main&style=flat-square&label=CI" alt="CI status"></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-6d28d9?style=flat-square" alt="License: MIT or Apache-2.0"></a>
+</p>
+
+<p>
+  <a href="#quick-start">Quick start</a> &middot;
+  <a href="#what-stays-in-sync">What stays in sync</a> &middot;
+  <a href="#daily-use">Daily use</a> &middot;
+  <a href="#configuration">Configuration</a> &middot;
+  <a href="#privacy-and-security">Privacy</a> &middot;
+  <a href="https://tashimotor.github.io/taskmesh/">Website</a>
+</p>
+
+<p>
+  <img src="assets/dashboard.png" alt="TaskMesh live status dashboard and interactive menu in a macOS terminal" width="840">
+</p>
+
+</div>
+
+## Why TaskMesh
+
+Google Tasks fits inside Gmail and Google Calendar, while Apple Reminders powers Siri, macOS notifications, iPhone widgets, and Apple Watch alerts. TaskMesh connects both apps directly from your Mac without a cloud relay or subscription.
+
+- **Any-to-any sync links**: Connect Google Tasks to Apple Reminders, link multiple Google accounts on the same Mac, mirror lists inside the same provider, or combine more than two lists in one sync link.
+- **Exact due times, native alerts, and snooze**: Timed Google Tasks create dated Apple Reminders with native EventKit alarms across macOS, iPhone, and Apple Watch. Snoozing a reminder past its due time reschedules the Google Task, or stays local when you set `snooze_sync_mode = "local_only"`.
+- **Fast local reactions and background sync**: Changes in Apple Reminders trigger a sync after a 1.5-second debounce window. A macOS LaunchAgent polls Google Tasks every 3 minutes and runs a full reconciliation every 6 hours.
+- **Mass-delete safety and dry runs**: Built-in delete limits pause unexpected deletion spikes before an accidental wipe spreads across lists. Dry-run previews print planned changes without modifying tasks, and removing an account or sync link leaves remote tasks intact.
+- **Quota-aware Google sync**: TaskMesh caches Google task lists for 1 hour, skips redundant reads for unchanged completed tasks, and backs off automatically if your Google Cloud project hits the 5,000 free daily requests limit.
+- **Local storage and privacy**: OAuth tokens and client credentials live in the macOS Keychain, sync state lives in a local SQLite database, and TaskMesh never contacts developer-hosted servers.
+
+## What stays in sync
+
+TaskMesh keeps task data aligned across every list in a sync link:
+
+- **Task details and state**: Titles, notes, completion status, completed history, starred or flagged state, and deadlines for non-recurring tasks sync across linked lists.
+- **Schedules and recurrence**: Due dates, exact due times with timezones, and daily, weekly, monthly, or yearly recurrence rules sync across providers.
+- **Apple Reminders subtasks**: When you grant optional Full Disk Access, TaskMesh reads parent-child relationships from the local Reminders database in read-only mode. Without Full Disk Access, TaskMesh syncs lists in flat mode.
+- **Non-destructive removal**: Removing a Google account or sync link deletes local configuration and sync state while leaving your Google Tasks and Apple Reminders untouched.
 
 ## Quick start
 
-Build, sign, and install the executable into `~/.local/bin/taskmesh`:
+### Prerequisites
+
+You need macOS, the Rust stable toolchain (`rustup` with `cargo`), and a Google Cloud Desktop OAuth client file (`client_secret.json`) for any Google Tasks accounts you connect.
+
+<details>
+<summary>How to get a Google Cloud client_secret.json</summary>
+
+1. Create or open a project in Google Cloud Console.
+2. Enable the Google Tasks API so your project can reach the official Google Tasks MCP endpoint (`https://tasksmcp.googleapis.com/mcp/v1`).
+3. Configure the OAuth consent screen (External in Testing mode works for personal use), add your Google account addresses as test users, and include the `https://www.googleapis.com/auth/tasks` scope.
+4. Under Credentials, create an OAuth client ID with application type Desktop app. TaskMesh binds an ephemeral loopback callback on `http://127.0.0.1:<port>/callback`.
+5. Download the JSON file. You can drag and drop it directly into the setup wizard when prompted.
+
+</details>
+
+### Build and install
+
+Clone the repository and run the macOS build script:
+
+```bash
+git clone https://github.com/tashimotor/taskmesh.git
+cd taskmesh
+./scripts/build-macos.sh --install
+```
+
+The script compiles the release binary, embeds the Reminders `Info.plist`, signs the executable, and installs it at `~/.local/bin/taskmesh`. Add `~/.local/bin` to your `PATH` if your shell does not find `taskmesh`.
+
+<details>
+<summary>Recommended: sign with a local certificate so macOS remembers permissions across rebuilds</summary>
+
+Ad-hoc signatures change on every rebuild, which can cause macOS to re-prompt for Keychain or Full Disk Access. Create a self-signed Code Signing certificate in Keychain Access (for example `TaskMesh Local Dev`), then pass its name when building:
 
 ```bash
 TASKMESH_SIGN_IDENTITY="TaskMesh Local Dev" ./scripts/build-macos.sh --install
 ```
 
-Replace `"TaskMesh Local Dev"` with a stable local code-signing identity from Keychain Access so macOS preserves Keychain and Full Disk Access permissions across rebuilds.
+</details>
 
-Run `taskmesh` in an interactive terminal to launch the setup wizard when `config.toml` does not exist yet (or run `taskmesh setup`). The wizard connects accounts (`Google Tasks`, `Apple Reminders`), builds bidirectional sync links, guides optional Full Disk Access setup for Apple Reminders subtasks, runs an initial sync or dry-run preview, and installs the macOS LaunchAgent.
+### Run the interactive setup
 
-After setup, running `taskmesh` in a terminal prints the local live status dashboard (LaunchAgent state, last sync summary, connected accounts, and sync links) and opens the interactive menu: `Add sync link`, `Edit or remove sync link`, `Add account`, `Manage accounts`, `Sync now`, `Permissions & diagnostics (doctor)`, `Background service`, `Re-run onboarding`, and `Exit`. Selecting `Add account` or `Manage accounts` opens provider submenus (`Google Tasks`, `Apple Reminders`).
+Launch TaskMesh in a terminal:
 
-## Sync behavior and Google Tasks MCP quota
+```bash
+taskmesh
+```
 
-The synchronization engine runs a bidirectional three-way merge with configurable conflict policies, snooze handling (`reschedule` or `local_only`), and mass-delete circuit breakers. Local state lives in SQLite under schema v2, which keys bindings by `(canonical_id, provider_id, list_id)` and upgrades schema v1 databases transactionally on write open.
+When no `config.toml` exists yet, `taskmesh` opens the guided setup wizard (also available as `taskmesh setup`). The wizard checks binary signing, connects your Google Tasks and Apple Reminders accounts, builds your initial sync link, walks through optional Full Disk Access for subtasks, previews or runs an initial sync, and installs the background macOS LaunchAgent.
 
-Apple Reminders changes trigger debounced syncs (`debounce_ms = 1500`) via macOS EventKit notifications. Google Tasks changes are polled every `poll_interval_secs = 180` (3 minutes) by default, and a full reconciliation runs every `full_sync_interval_hours = 6`.
+<div align="center">
+  <img src="assets/setup.png" alt="TaskMesh interactive setup wizard configuring accounts, a sync link, and the initial sync" width="840">
+</div>
 
-Google Tasks MCP enforces a free Standard Tier quota of 5,000 requests per day per Google Cloud project (`Daily Free Requests`). TaskMesh reduces request usage with these safeguards:
+## Daily use
 
-- **Default list and container caching**: `ensure_container` resolves `~default` without calling `list_task_lists` and caches named Google lists for 1 hour (refreshing on cache miss or explicit `list_containers` calls).
-- **On-demand completed task lookups**: incremental sync skips proactive `get_task` calls for unchanged completed tasks on all providers, looks them up on demand when another endpoint changes or tombstones them, and cleans up physically deleted historical completed tasks during periodic full reconciliations.
-- **Fast-fail and daemon backoff on HTTP 429**: daily quota HTTP 429 responses fail immediately without retries and extract the clean message from JSON-RPC `result.content`; the background daemon pauses polling with exponential backoff from 60 seconds (or `poll_interval_secs`) up to 30 minutes and skips wake retry loops on HTTP 429.
+After setup, running `taskmesh` in a terminal prints the local status dashboard and opens the interactive menu: `Add sync link`, `Edit or remove sync link`, `Add account`, `Manage accounts`, `Sync now`, `Permissions & diagnostics (doctor)`, `Background service`, `Re-run onboarding`, and `Exit`. Pressing `Esc` goes back, and pressing `Ctrl-C` exits cleanly.
+
+Every subcommand also works directly for scripting and accepts `--config <PATH>`. You can use `accounts` as an alias for `account`, and `links`, `group`, or `groups` as aliases for `link`.
+
+```bash
+# Status and diagnostics
+taskmesh status
+taskmesh doctor
+
+# Manual sync
+taskmesh sync
+taskmesh sync --dry-run
+taskmesh sync --full
+taskmesh sync --group personal
+taskmesh sync --allow-mass-delete
+
+# Accounts and OAuth
+taskmesh account list
+taskmesh account add work --client-secret ~/Downloads/client_secret.json
+taskmesh account remove work --purge-secrets
+taskmesh auth login --account personal
+taskmesh auth status
+taskmesh auth logout --account personal
+
+# Lists and sync links
+taskmesh lists
+taskmesh link list
+taskmesh link add --endpoint google:personal:~default --endpoint "apple:Personal"
+taskmesh link add --endpoint google:work:Work --endpoint "apple:Work" --only-scheduled --no-completed
+taskmesh link remove work
+
+# Background service (macOS LaunchAgent)
+taskmesh service install
+taskmesh service start
+taskmesh service stop
+taskmesh service status
+taskmesh service uninstall
+taskmesh service logs --lines 100
+
+# Headless initialization
+taskmesh init --non-interactive --empty
+```
+
+## Common setups
+
+- **Personal and work Google accounts**: Add named accounts (`personal`, `work`) and bind each account to its own Apple Reminders list. Additional accounts reuse the shared `default` OAuth client credentials automatically, or you can store isolated credentials per account with `--per-account-secret`.
+- **Same-provider and multi-list sync**: Pair two Google accounts (for example `google:personal [Shared]` and `google:work [Shared]`), pair two Apple Reminders lists, or attach extra lists to an existing sync link.
+- **Scheduled tasks only**: Pass `--only-scheduled` when creating a sync link (or set `only_scheduled = true`) to sync only tasks with a due date or scheduled time, leaving undated backlog items inside Google Tasks. Pass `--no-completed` to exclude completed tasks.
 
 ## macOS permissions
 
-Reminders access is requested when adding Apple Reminders or executing a sync. Running `taskmesh status` and viewing the interactive dashboard check authorization via `EKEventStore::authorizationStatusForEntityType` without triggering TCC permission dialogs.
-
-Full Disk Access is optional and enables read-only discovery of Apple Reminders subtasks (`subtasks_sqlite = "auto"` falls back to flat mode when unavailable). macOS evaluates Full Disk Access separately for your terminal application during manual CLI commands and for `~/.local/bin/taskmesh` when launched by `launchd`.
-
-## Workspace layout
-
-- **crates/taskmesh-core**: holds domain types, configuration schema and validated mutations (`config.rs`), token store traits and file/memory backends (`auth.rs`), SQLite state store with schema v2 migration and read-only open (`store.rs`), and the three-way merge synchronization engine (`engine.rs`).
-- **crates/taskmesh-macos**: integrates with macOS Keychain (`io.github.tashimotor.taskmesh`, `keychain.rs`), `CFRunLoop` change and wake watchers (`watcher.rs`), LaunchAgent management (`launchd.rs`), and binary signing, embedded `Info.plist`, System Settings, and Finder helpers (`permissions.rs`).
-- **crates/taskmesh-provider-google**: implements Google OAuth 2.0 PKCE (`S256`, `oauth.rs`), the Streamable HTTP MCP client with sanitized HTTP error extraction and daily-429 fast-fail (`mcp.rs`), and the Google Tasks provider with container caching (`provider.rs`).
-- **crates/taskmesh-provider-apple**: implements the EventKit reminders provider with non-prompting authorization checks (`eventkit.rs`), alarm snooze handling, and structured read-only SQLite subtask probing (`subtasks_sqlite.rs`).
-- **crates/taskmesh-cli**: builds the `taskmesh` binary and reactive daemon across `main.rs` (CLI dispatch), `daemon.rs` (background sync loop and rate-limit backoff), `dashboard.rs` (local status snapshot and rendering), `interactive.rs` (`inquire`-based menus and sync-link builder), `manage.rs` (account, endpoint, path, and credential helpers), and `onboarding.rs` (interactive setup wizard).
-- **scripts/build-macos.sh**: builds the release binary, validates `__TEXT,__info_plist` with `otool`, signs and verifies it with `codesign`, and copies it to `~/.local/bin/taskmesh` with `--install`.
-- **docs/**: holds the static GitHub Pages site (`index.html`, `privacy.html`, `terms.html`, `styles.css`, and `.nojekyll`).
-- **.github/**: holds the fork-safe CI workflow (`workflows/ci.yml`), `CODEOWNERS`, Issue Forms (`ISSUE_TEMPLATE/`), and Pull Request template (`PULL_REQUEST_TEMPLATE.md`).
-
-The root `Cargo.toml` declares shared dependency requirements under `[workspace.dependencies]` and defines internal path dependencies between workspace crates. `inquire = "0.9"` is depended on only by `crates/taskmesh-cli`.
-
-## Requirements
-
-Building and testing the full workspace requires macOS with the Rust stable toolchain (`rustfmt` and `clippy` components installed). `scripts/build-macos.sh` and `taskmesh doctor` invoke `otool` and `codesign` on macOS. The cross-platform crates (`taskmesh-core` and `taskmesh-provider-google`) compile and pass tests on Linux.
+- **Reminders access**: macOS requests Reminders permission when you connect Apple Reminders or run a sync. Running `taskmesh status` or opening the interactive dashboard checks permission state without triggering system dialogs.
+- **Full Disk Access (optional)**: Grant Full Disk Access only if you want Apple Reminders subtask hierarchy to sync; without it, TaskMesh syncs lists in flat mode. macOS checks Full Disk Access separately for your terminal app during manual CLI commands and for `~/.local/bin/taskmesh` when `launchd` runs the background service. In `taskmesh`, select `Manage accounts`, then `apple:reminders`, and choose `Open Full Disk Access settings & reveal binary in Finder` to locate and add the binary.
 
 ## Configuration
 
-TaskMesh resolves `config.toml` in the following order: `--config <PATH>`, `TASKMESH_CONFIG`, `~/.config/taskmesh/config.toml` when that file exists, and `<config_dir>/taskmesh/config.toml` (`~/Library/Application Support/taskmesh/config.toml` on macOS).
+TaskMesh resolves `config.toml` in this order: `--config <PATH>`, the `TASKMESH_CONFIG` environment variable, `~/.config/taskmesh/config.toml` when that file exists, and `~/Library/Application Support/taskmesh/config.toml` on macOS.
 
-The example below matches the schema and defaults in `crates/taskmesh-core/src/config.rs` with optional multi-account overrides included:
+The example below reflects the default settings with named `personal` and `work` Google accounts:
 
 ```toml
 [sync]
@@ -75,7 +183,10 @@ token_store = "keychain" # "keychain" | "file"
 endpoint = "https://tasksmcp.googleapis.com/mcp/v1"
 # client_secret_path = "/path/to/client_secret.json"
 
-# Optional per-account overrides (account names match ASCII [a-z0-9_-]{1,64}).
+[providers.google.accounts.personal]
+# endpoint = "https://tasksmcp.googleapis.com/mcp/v1"
+# client_secret_path = "/path/to/personal_client_secret.json"
+
 [providers.google.accounts.work]
 # endpoint = "https://tasksmcp.googleapis.com/mcp/v1"
 # client_secret_path = "/path/to/work_client_secret.json"
@@ -84,18 +195,17 @@ endpoint = "https://tasksmcp.googleapis.com/mcp/v1"
 subtasks_sqlite = "auto" # "auto" | "off" | "required"
 
 [[groups]]
-id = "default"
+id = "personal"
 only_scheduled = false
 include_completed = true
 endpoints = [
-    { provider = "google", list = "~default" },
-    { provider = "apple", list = "Google Tasks" },
+    { provider = "google", account = "personal", list = "~default" },
+    { provider = "apple", list = "Personal" },
 ]
 
-# Optional second group binding a named Google account.
 [[groups]]
 id = "work"
-only_scheduled = false
+only_scheduled = true
 include_completed = true
 endpoints = [
     { provider = "google", account = "work", list = "Work" },
@@ -103,75 +213,32 @@ endpoints = [
 ]
 ```
 
-Omitting `account` on a Google endpoint defaults to `"default"`. Setting `account` on an Apple endpoint fails validation. Each group requires at least 2 endpoints, and each `(provider_instance, list)` pair may appear in at most one group. Groups may pair lists from the same provider (for example two Google accounts or two Apple Reminders lists) or link more than two endpoints in a single group.
+Common tuning options:
 
-## Command-line interface
+- **`conflict_policy`**: Choose `newest_wins` (default), `google_wins`, or `apple_wins` to decide which edit wins when the same task changes on multiple endpoints.
+- **`delete_policy`**: Choose `two_way` (default), `no_delete`, `google_to_apple`, or `apple_to_google` to control how deletions propagate.
+- **`max_deletes_per_cycle` and `max_delete_ratio`**: Default limits of `20` tasks and `0.30` (30%) pause mass deletions until you preview with `taskmesh sync --dry-run` or override once with `taskmesh sync --allow-mass-delete`.
+- **`snooze_sync_mode`**: Choose `reschedule` (default) to push Apple Reminders snoozes back to Google Tasks, or `local_only` to keep snoozes local to Apple devices.
+- **`providers.apple.subtasks_sqlite`**: Choose `auto` (default, falls back to flat mode when Full Disk Access is unavailable), `off`, or `required`.
+- **`security.token_store`**: Choose `keychain` (default on macOS) or `file` (writes `0600` files under `~/Library/Application Support/taskmesh/secrets`).
 
-Every subcommand accepts the global `--config <PATH>` option.
+## Privacy and security
 
-Running bare `taskmesh` adapts to whether standard input and output are terminals (TTY) and whether `config.toml` exists:
+TaskMesh runs locally on your Mac with no developer-hosted servers, analytics, or telemetry. It communicates directly with Apple Reminders via EventKit, with Google OAuth (`S256` PKCE), and with the official Google Tasks MCP endpoint (`https://tasksmcp.googleapis.com/mcp/v1`).
 
-- In a TTY without `config.toml`, `taskmesh` launches the interactive onboarding wizard.
-- In a TTY with `config.toml`, `taskmesh` prints the local status dashboard and opens the interactive dashboard menu.
-- Outside a TTY with `config.toml`, `taskmesh` prints the local status output.
-- Outside a TTY without `config.toml`, `taskmesh` exits with an error directing you to run `taskmesh setup` in a terminal or `taskmesh init --non-interactive`.
+OAuth tokens and imported client credentials live in the macOS Keychain under service `io.github.tashimotor.taskmesh`, or in `0600` files when you configure `security.token_store = "file"`. TaskMesh redacts tokens, authorization codes, and client secrets from logs and error output.
 
-Subcommands:
+You can revoke access at any time with `taskmesh auth logout --account <label>`, remove stored credentials with `taskmesh account remove <label> --purge-secrets`, or revoke TaskMesh under Google Account third-party connections. Read the [Privacy Policy](https://tashimotor.github.io/taskmesh/privacy.html) and [Terms of Service](https://tashimotor.github.io/taskmesh/terms.html) for full details.
 
-- `taskmesh setup`: runs the interactive onboarding wizard and requires a TTY.
-- `taskmesh init [--account <ACCOUNT>] [--client-secret <PATH>] [--force] [--non-interactive] [--empty]`: creates directories and `config.toml`, and optionally imports Google OAuth client credentials into the token store (default account `default`). Passing `--empty` writes a configuration with no default sync groups, and `--non-interactive` skips the interactive onboarding wizard. When run without flags in a TTY and `config.toml` does not exist yet, `taskmesh init` delegates to the interactive onboarding wizard.
-- `taskmesh account list` (`accounts` aliases `account` across `list`, `add`, and `remove`): prints configured Google account profiles, group membership, credential status, and token status without printing secret values.
-- `taskmesh account add <label> [--provider <PROVIDER>] [--client-secret <PATH>] [--per-account-secret | --shared-client-secret] [--no-login]`: adds a Google account profile (`--provider` accepts `google`, defaulting to `google`; passing `--provider apple` exits with a configuration error pointing to `taskmesh link add --endpoint apple:<list>`). Passing `--client-secret` imports credentials into the shared `default` slot when unset, or under `<label>` otherwise; `--per-account-secret` forces storage under `<label>`, and `--shared-client-secret` writes to `default` (overwriting if present). Interactive OAuth login runs automatically unless `--no-login` is passed.
-- `taskmesh account remove <label> [--provider <PROVIDER>] [--purge-secrets]`: removes the Google account profile and its OAuth token without deleting remote tasks (`--provider` accepts `google`, defaulting to `google`; passing `--provider apple` exits with a configuration error pointing to `taskmesh link add --endpoint apple:<list>`). Passing `--purge-secrets` also deletes stored client credentials; it keeps shared `default` credentials when other Google accounts remain configured.
-- `taskmesh link list` (`links`, `group`, and `groups` alias `link` across `list`, `add`, and `remove`): prints configured sync groups, endpoints, filter flags, and warnings for same-provider groups using `google_to_apple` or `apple_to_google` delete policies.
-- `taskmesh link add [--id <ID>] --endpoint <SPEC> --endpoint <SPEC>... [--only-scheduled] [--no-completed]`: adds a sync group linking at least 2 endpoints. Each `<SPEC>` uses `apple:<list>` or `google:<account>:<list>`. When `--id` is omitted, TaskMesh derives a unique group ID from the first two endpoint list names. Passing `--only-scheduled` limits sync to tasks with a due date or scheduled time, and `--no-completed` excludes completed tasks.
-- `taskmesh link remove <id>`: removes the sync group from `config.toml` and deletes its local state rows from SQLite without deleting remote tasks.
-- `taskmesh auth login [--account <ACCOUNT>]`: runs interactive OAuth 2.0 PKCE login in the browser for the selected Google account profile (default `default`).
-- `taskmesh auth status [--account <ACCOUNT>]`: prints client credential and token status without printing secret values (checks all configured accounts when `--account` is omitted).
-- `taskmesh auth logout [--account <ACCOUNT>]`: deletes only the stored OAuth token for the selected Google account profile (default `default`), leaving stored client credentials intact.
-- `taskmesh lists [--account <ACCOUNT>]`: lists accessible Google Tasks lists and Apple Reminders lists (queries all configured Google accounts when `--account` is omitted).
-- `taskmesh sync [--once] [--full] [--dry-run] [--allow-mass-delete] [--group <ID>]`: runs a single synchronization cycle.
-- `taskmesh daemon`: runs the reactive background synchronization daemon.
-- `taskmesh service install|uninstall|start|stop|status`: manages the macOS LaunchAgent plist (`io.github.tashimotor.taskmesh`).
-- `taskmesh service logs [--lines <LINES>]`: prints trailing lines per daemon log file (default `50`).
-- `taskmesh status`: prints the local status dashboard without network calls or TCC prompts, opening existing SQLite state read-only.
-- `taskmesh doctor`: checks configuration, state DB, macOS signing, embedded `__TEXT,__info_plist`, token store, Google MCP connectivity, EventKit access, and optional subtask SQLite availability.
+## Troubleshooting
 
-Run `taskmesh sync --full` after replacing a synced list with a new list ID.
+- **Run full diagnostics**: Execute `taskmesh doctor` to check configuration validity, code signing, Keychain credentials, Google Tasks reachability, Reminders access, and subtask database permissions in one pass.
+- **Inspect background logs**: Run `taskmesh service logs --lines 100` to view recent output from the LaunchAgent daemon (default is `50` lines).
+- **After recreating a synced list**: Run `taskmesh sync --full` so TaskMesh refreshes list bindings after a list ID changes.
+- **Repeated permission prompts after rebuilding**: Sign the binary with a stable local certificate via `TASKMESH_SIGN_IDENTITY` when running `./scripts/build-macos.sh --install`.
 
-## Development commands
+## Development, contributing, and license
 
-Run checks from the repository root with Cargo on `PATH`:
+Read [AGENTS.md](AGENTS.md) for the Rust workspace layout, architecture invariants, and build verification commands. Read [CONTRIBUTING.md](CONTRIBUTING.md) for the Issue-first Pull Request workflow, and report vulnerabilities privately according to [SECURITY.md](SECURITY.md).
 
-```bash
-export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
-cargo metadata --no-deps
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-```
-
-On Linux, CI runs the cross-platform checks:
-
-```bash
-cargo fmt --all --check
-cargo clippy -p taskmesh-core -p taskmesh-provider-google --all-targets -- -D warnings
-cargo test -p taskmesh-core -p taskmesh-provider-google
-```
-
-To build, inspect, sign, and optionally install the macOS binary:
-
-```bash
-./scripts/build-macos.sh
-./scripts/build-macos.sh --install
-```
-
-Set `TASKMESH_SIGN_IDENTITY` to choose a code-signing identity; the script defaults to ad-hoc signing (`-`).
-
-## Contributing and security
-
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening an Issue or Pull Request. Direct pushes to `main` are blocked, and Pull Requests require a linked Issue. Report security vulnerabilities privately following [SECURITY.md](SECURITY.md).
-
-## License
-
-TaskMesh is dual-licensed under the MIT License (`LICENSE-MIT`) or the Apache License, Version 2.0 (`LICENSE-APACHE`).
+TaskMesh is dual-licensed under the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE).
