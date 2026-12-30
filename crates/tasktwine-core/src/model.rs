@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveTime, Utc, Weekday};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
@@ -126,6 +126,95 @@ impl RecurrenceRule {
         self.interval.unwrap_or(1)
     }
 
+    /// Returns a normalized copy with explicit interval, positive `count_limit`, and sorted weekdays.
+    pub fn normalized(&self) -> Self {
+        let weekly_schedule = self.weekly_schedule.as_ref().map(|w| {
+            let mut days_of_week = w.days_of_week.clone();
+            days_of_week.sort();
+            days_of_week.dedup();
+            WeeklySchedule { days_of_week }
+        });
+        Self {
+            interval: Some(self.effective_interval()),
+            count_limit: self.count_limit.filter(|&c| c > 0),
+            end_date: self.end_date,
+            daily_schedule: self.daily_schedule.clone(),
+            weekly_schedule,
+            monthly_schedule: self.monthly_schedule.clone(),
+            yearly_schedule: self.yearly_schedule.clone(),
+        }
+    }
+
+    /// Returns `true` when both rules share the same interval and schedule pattern, ignoring end bounds.
+    pub fn same_series_pattern(&self, other: &Self) -> bool {
+        let lhs = self.normalized();
+        let rhs = other.normalized();
+        lhs.interval == rhs.interval
+            && lhs.daily_schedule == rhs.daily_schedule
+            && lhs.weekly_schedule == rhs.weekly_schedule
+            && lhs.monthly_schedule == rhs.monthly_schedule
+            && lhs.yearly_schedule == rhs.yearly_schedule
+    }
+
+    /// Computes the next occurrence date strictly after `from`, respecting `end_date`.
+    pub fn next_occurrence_date(&self, from: NaiveDate) -> Option<NaiveDate> {
+        self.next_occurrence_dates(from).into_iter().next()
+    }
+
+    /// Computes candidate next occurrence dates strictly after `from`, respecting `end_date`.
+    ///
+    /// For weekly rules with `interval > 1`, both Monday-start and Sunday-start week boundaries
+    /// are included so rollover matching agrees across providers using different `WKST` defaults.
+    pub fn next_occurrence_dates(&self, from: NaiveDate) -> Vec<NaiveDate> {
+        if self.validate().is_err() {
+            return Vec::new();
+        }
+        let interval = self.effective_interval();
+        let mut candidates = Vec::new();
+
+        if self.daily_schedule.is_some() {
+            if let Some(next) = from.checked_add_days(Days::new(u64::from(interval))) {
+                candidates.push(next);
+            }
+        } else if let Some(weekly) = &self.weekly_schedule {
+            if weekly.days_of_week.is_empty() {
+                if let Some(next) = from.checked_add_days(Days::new(u64::from(interval) * 7)) {
+                    candidates.push(next);
+                }
+            } else {
+                let mut days = weekly.days_of_week.clone();
+                days.sort();
+                days.dedup();
+                if let Some(next) = next_weekly_date(from, interval, &days, true) {
+                    candidates.push(next);
+                }
+                if interval > 1
+                    && let Some(next_sun) = next_weekly_date(from, interval, &days, false)
+                    && !candidates.contains(&next_sun)
+                {
+                    candidates.push(next_sun);
+                }
+            }
+        } else if let Some(monthly) = &self.monthly_schedule {
+            if let Some(next) = next_monthly_date(from, interval, monthly) {
+                candidates.push(next);
+            }
+        } else if self.yearly_schedule.is_some()
+            && let Ok(years) = i32::try_from(interval)
+            && let Some(new_year) = from.year().checked_add(years)
+        {
+            let day = from.day().min(days_in_month(new_year, from.month()));
+            if let Some(next) = NaiveDate::from_ymd_opt(new_year, from.month(), day) {
+                candidates.push(next);
+            }
+        }
+
+        if let Some(end_date) = self.end_date {
+            candidates.retain(|&date| date <= end_date);
+        }
+        candidates
+    }
+
     /// Validates that exactly one schedule variant is populated and numeric bounds are sane.
     pub fn validate(&self) -> Result<()> {
         if self.interval == Some(0) {
@@ -169,6 +258,112 @@ impl RecurrenceRule {
         }
         Ok(())
     }
+}
+
+impl DayOfWeek {
+    fn to_chrono_weekday(self) -> Weekday {
+        match self {
+            Self::Monday => Weekday::Mon,
+            Self::Tuesday => Weekday::Tue,
+            Self::Wednesday => Weekday::Wed,
+            Self::Thursday => Weekday::Thu,
+            Self::Friday => Weekday::Fri,
+            Self::Saturday => Weekday::Sat,
+            Self::Sunday => Weekday::Sun,
+        }
+    }
+}
+
+fn next_weekly_date(
+    from: NaiveDate,
+    interval: u32,
+    days: &[DayOfWeek],
+    monday_start: bool,
+) -> Option<NaiveDate> {
+    let day_offset = |w: Weekday| -> u32 {
+        if monday_start {
+            w.num_days_from_monday()
+        } else {
+            w.num_days_from_sunday()
+        }
+    };
+    let from_offset = day_offset(from.weekday());
+    let week_start = from.checked_sub_days(Days::new(u64::from(from_offset)))?;
+
+    let mut offsets: Vec<u32> = days
+        .iter()
+        .map(|d| day_offset(d.to_chrono_weekday()))
+        .collect();
+    offsets.sort_unstable();
+    offsets.dedup();
+
+    if let Some(&next_offset) = offsets.iter().find(|&&off| off > from_offset) {
+        return week_start.checked_add_days(Days::new(u64::from(next_offset)));
+    }
+    let first_offset = *offsets.first()?;
+    let total_days = u64::from(interval)
+        .checked_mul(7)?
+        .checked_add(u64::from(first_offset))?;
+    week_start.checked_add_days(Days::new(total_days))
+}
+
+fn next_monthly_date(
+    from: NaiveDate,
+    interval: u32,
+    monthly: &MonthlySchedule,
+) -> Option<NaiveDate> {
+    let (mut year, mut month) = (from.year(), from.month());
+    match (monthly.day_of_month, &monthly.monthly_day_of_week) {
+        (Some(day_spec), None) => {
+            (year, month) = add_months(year, month, interval)?;
+            let last_day = days_in_month(year, month);
+            let target_day = if day_spec == -1 {
+                last_day
+            } else {
+                u32::try_from(day_spec).ok()?.min(last_day)
+            };
+            NaiveDate::from_ymd_opt(year, month, target_day)
+        }
+        (None, Some(ordinal)) => {
+            let target_weekday = ordinal.day_of_week.to_chrono_weekday();
+            for _ in 0..12 {
+                (year, month) = add_months(year, month, interval)?;
+                let last_day = days_in_month(year, month);
+                let matching: Vec<NaiveDate> = (1..=last_day)
+                    .filter_map(|d| NaiveDate::from_ymd_opt(year, month, d))
+                    .filter(|d| d.weekday() == target_weekday)
+                    .collect();
+                let picked = if ordinal.week_of_month == -1 {
+                    matching.last().copied()
+                } else if ordinal.week_of_month >= 1 {
+                    matching.get((ordinal.week_of_month - 1) as usize).copied()
+                } else {
+                    None
+                };
+                if picked.is_some() {
+                    return picked;
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn add_months(year: i32, month: u32, add: u32) -> Option<(i32, u32)> {
+    let total = i64::from(year) * 12 + i64::from(month - 1) + i64::from(add);
+    let new_year = i32::try_from(total.div_euclid(12)).ok()?;
+    let new_month = u32::try_from(total.rem_euclid(12) + 1).ok()?;
+    Some((new_year, new_month))
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let next = if month == 12 {
+        NaiveDate::from_ymd_opt(year + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(year, month + 1, 1)
+    };
+    next.and_then(|d| d.pred_opt()).map_or(28, |d| d.day())
 }
 
 /// Remote task list or reminder container reported by a provider.
@@ -524,5 +719,171 @@ mod tests {
         assert!(report.deletes_blocked);
         assert!(report.elicitation_blocked);
         assert_eq!(report.warnings, vec!["w1", "w2"]);
+    }
+
+    #[test]
+    fn recurrence_rule_normalizes_and_matches_series_pattern() {
+        let a = RecurrenceRule {
+            interval: None,
+            count_limit: Some(0),
+            end_date: NaiveDate::from_ymd_opt(2027, 1, 11),
+            weekly_schedule: Some(WeeklySchedule {
+                days_of_week: vec![DayOfWeek::Friday, DayOfWeek::Monday, DayOfWeek::Friday],
+            }),
+            ..Default::default()
+        };
+        let b = RecurrenceRule {
+            interval: Some(1),
+            count_limit: Some(5),
+            end_date: NaiveDate::from_ymd_opt(2027, 2, 1),
+            weekly_schedule: Some(WeeklySchedule {
+                days_of_week: vec![DayOfWeek::Monday, DayOfWeek::Friday],
+            }),
+            ..Default::default()
+        };
+        let norm_a = a.normalized();
+        assert_eq!(norm_a.interval, Some(1));
+        assert_eq!(norm_a.count_limit, None);
+        assert_eq!(
+            norm_a.weekly_schedule.unwrap().days_of_week,
+            vec![DayOfWeek::Monday, DayOfWeek::Friday]
+        );
+        assert!(a.same_series_pattern(&b));
+
+        let c = RecurrenceRule {
+            interval: Some(2),
+            weekly_schedule: b.weekly_schedule.clone(),
+            ..Default::default()
+        };
+        assert!(!a.same_series_pattern(&c));
+    }
+
+    #[test]
+    fn recurrence_rule_computes_next_occurrence_dates() {
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+
+        let daily = RecurrenceRule {
+            interval: Some(1),
+            end_date: Some(d(2027, 1, 11)),
+            daily_schedule: Some(DailySchedule {}),
+            ..Default::default()
+        };
+        assert_eq!(
+            daily.next_occurrence_date(d(2026, 12, 31)),
+            Some(d(2027, 1, 1))
+        );
+        assert_eq!(
+            daily.next_occurrence_date(d(2027, 1, 10)),
+            Some(d(2027, 1, 11))
+        );
+        assert_eq!(daily.next_occurrence_date(d(2027, 1, 11)), None);
+
+        let weekly_empty = RecurrenceRule {
+            interval: Some(2),
+            weekly_schedule: Some(WeeklySchedule::default()),
+            ..Default::default()
+        };
+        assert_eq!(
+            weekly_empty.next_occurrence_date(d(2026, 12, 31)),
+            Some(d(2027, 1, 14))
+        );
+
+        let weekly_multi = RecurrenceRule {
+            interval: Some(1),
+            weekly_schedule: Some(WeeklySchedule {
+                days_of_week: vec![DayOfWeek::Friday, DayOfWeek::Monday],
+            }),
+            ..Default::default()
+        };
+        // 2026-12-28 is Monday, 2027-01-01 is Friday.
+        assert_eq!(
+            weekly_multi.next_occurrence_date(d(2026, 12, 28)),
+            Some(d(2027, 1, 1))
+        );
+        assert_eq!(
+            weekly_multi.next_occurrence_date(d(2027, 1, 1)),
+            Some(d(2027, 1, 4))
+        );
+
+        let weekly_biweekly = RecurrenceRule {
+            interval: Some(2),
+            weekly_schedule: Some(WeeklySchedule {
+                days_of_week: vec![DayOfWeek::Sunday, DayOfWeek::Tuesday],
+            }),
+            ..Default::default()
+        };
+        // 2027-01-03 is Sunday: Monday-start jumps to 2027-01-12, Sunday-start picks 2027-01-05.
+        assert_eq!(
+            weekly_biweekly.next_occurrence_dates(d(2027, 1, 3)),
+            vec![d(2027, 1, 12), d(2027, 1, 5)]
+        );
+
+        let monthly_clamp = RecurrenceRule {
+            interval: Some(1),
+            monthly_schedule: Some(MonthlySchedule {
+                day_of_month: Some(31),
+                monthly_day_of_week: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            monthly_clamp.next_occurrence_date(d(2027, 1, 31)),
+            Some(d(2027, 2, 28))
+        );
+
+        let monthly_last = RecurrenceRule {
+            interval: Some(1),
+            monthly_schedule: Some(MonthlySchedule {
+                day_of_month: Some(-1),
+                monthly_day_of_week: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            monthly_last.next_occurrence_date(d(2028, 1, 31)),
+            Some(d(2028, 2, 29))
+        );
+
+        let second_tue = RecurrenceRule {
+            interval: Some(1),
+            monthly_schedule: Some(MonthlySchedule {
+                day_of_month: None,
+                monthly_day_of_week: Some(MonthlyDayOfWeek {
+                    week_of_month: 2,
+                    day_of_week: DayOfWeek::Tuesday,
+                }),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            second_tue.next_occurrence_date(d(2026, 12, 8)),
+            Some(d(2027, 1, 12))
+        );
+
+        let last_fri = RecurrenceRule {
+            interval: Some(1),
+            monthly_schedule: Some(MonthlySchedule {
+                day_of_month: None,
+                monthly_day_of_week: Some(MonthlyDayOfWeek {
+                    week_of_month: -1,
+                    day_of_week: DayOfWeek::Friday,
+                }),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            last_fri.next_occurrence_date(d(2026, 12, 25)),
+            Some(d(2027, 1, 29))
+        );
+
+        let yearly = RecurrenceRule {
+            interval: Some(1),
+            yearly_schedule: Some(YearlySchedule {}),
+            ..Default::default()
+        };
+        assert_eq!(
+            yearly.next_occurrence_date(d(2028, 2, 29)),
+            Some(d(2029, 2, 28))
+        );
     }
 }

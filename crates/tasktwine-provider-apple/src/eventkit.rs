@@ -5,11 +5,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
+use chrono::{
+    DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc, Weekday,
+};
 use chrono_tz::Tz;
 use tasktwine_core::config::{SnoozeSyncMode, SubtasksSqliteMode};
 use tasktwine_core::error::{Result, TaskTwineError};
-use tasktwine_core::model::{CanonicalTask, RemoteList, RemoteTask, TaskSchedule};
+use tasktwine_core::model::{
+    CanonicalTask, DailySchedule, DayOfWeek, MonthlyDayOfWeek, MonthlySchedule, RecurrenceRule,
+    RemoteList, RemoteTask, TaskSchedule, WeeklySchedule, YearlySchedule,
+};
 use tasktwine_core::provider::{FetchScope, ProviderCapabilities, ProviderKind, TaskProvider};
 
 use crate::subtasks_sqlite::probe_subtasks_available;
@@ -188,6 +193,308 @@ impl DueComponentsSpec {
             time,
             timezone,
         })
+    }
+}
+
+/// Platform-independent frequency matching EventKit's `EKRecurrenceFrequency`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppleRecurrenceFrequency {
+    Daily,
+    Weekly,
+    Monthly,
+    Yearly,
+}
+
+/// Platform-independent mirror of `EKRecurrenceDayOfWeek`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppleRecurrenceDayOfWeek {
+    /// `1 = Sunday, 2 = Monday, ..., 7 = Saturday` (matching `EKWeekday`).
+    pub weekday: i64,
+    /// `0` for every occurrence, `1..=5` or `-1` for ordinal weekday positions.
+    pub week_number: i64,
+}
+
+/// Platform-independent mirror of `EKRecurrenceRule`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecurrenceRuleSpec {
+    pub frequency: AppleRecurrenceFrequency,
+    pub interval: i64,
+    pub days_of_the_week: Vec<AppleRecurrenceDayOfWeek>,
+    pub days_of_the_month: Vec<i64>,
+    pub months_of_the_year: Vec<i64>,
+    pub weeks_of_the_year: Vec<i64>,
+    pub days_of_the_year: Vec<i64>,
+    pub set_positions: Vec<i64>,
+    pub end_date: Option<DateTime<Utc>>,
+    pub occurrence_count: u64,
+}
+
+impl RecurrenceRuleSpec {
+    /// Converts this EventKit recurrence rule into a canonical [`RecurrenceRule`].
+    ///
+    /// Returns `None` for invalid rules or complex patterns that cannot be represented losslessly.
+    pub fn to_canonical(
+        &self,
+        due_schedule: &TaskSchedule,
+        local_tz_name: &str,
+    ) -> Option<RecurrenceRule> {
+        if self.interval <= 0
+            || !self.weeks_of_the_year.is_empty()
+            || !self.days_of_the_year.is_empty()
+        {
+            return None;
+        }
+        let interval = u32::try_from(self.interval).ok()?;
+        let tz = schedule_timezone(due_schedule, local_tz_name);
+        let due_date = match due_schedule {
+            TaskSchedule::AllDay { date } | TaskSchedule::Timed { date, .. } => Some(*date),
+            TaskSchedule::Unscheduled => None,
+        };
+        let end_date = self.end_date.map(|dt| dt.with_timezone(&tz).date_naive());
+        let count_limit = (self.end_date.is_none() && self.occurrence_count > 0)
+            .then(|| u32::try_from(self.occurrence_count).ok())
+            .flatten();
+
+        let mut rule = RecurrenceRule {
+            interval: Some(interval),
+            count_limit,
+            end_date,
+            ..Default::default()
+        };
+
+        match self.frequency {
+            AppleRecurrenceFrequency::Daily => {
+                if !self.days_of_the_week.is_empty()
+                    || !self.days_of_the_month.is_empty()
+                    || !self.months_of_the_year.is_empty()
+                    || !self.set_positions.is_empty()
+                {
+                    return None;
+                }
+                rule.daily_schedule = Some(DailySchedule {});
+            }
+            AppleRecurrenceFrequency::Weekly => {
+                if !self.days_of_the_month.is_empty()
+                    || !self.months_of_the_year.is_empty()
+                    || !self.set_positions.is_empty()
+                {
+                    return None;
+                }
+                let mut days_of_week = Vec::with_capacity(self.days_of_the_week.len());
+                for item in &self.days_of_the_week {
+                    if item.week_number != 0 {
+                        return None;
+                    }
+                    days_of_week.push(ek_weekday_to_day_of_week(item.weekday)?);
+                }
+                if days_of_week.is_empty()
+                    && let Some(date) = due_date
+                {
+                    days_of_week.push(chrono_to_day_of_week(date.weekday()));
+                }
+                days_of_week.sort();
+                days_of_week.dedup();
+                rule.weekly_schedule = Some(WeeklySchedule { days_of_week });
+            }
+            AppleRecurrenceFrequency::Monthly => {
+                if !self.months_of_the_year.is_empty() {
+                    return None;
+                }
+                if !self.days_of_the_month.is_empty() {
+                    if !self.days_of_the_week.is_empty()
+                        || !self.set_positions.is_empty()
+                        || self.days_of_the_month.len() != 1
+                    {
+                        return None;
+                    }
+                    let day = self.days_of_the_month[0];
+                    if !((1..=31).contains(&day) || day == -1) {
+                        return None;
+                    }
+                    rule.monthly_schedule = Some(MonthlySchedule {
+                        day_of_month: Some(day as i8),
+                        monthly_day_of_week: None,
+                    });
+                } else if !self.days_of_the_week.is_empty() {
+                    if self.days_of_the_week.len() != 1 {
+                        return None;
+                    }
+                    let item = self.days_of_the_week[0];
+                    let day_of_week = ek_weekday_to_day_of_week(item.weekday)?;
+                    let week_of_month = if item.week_number != 0 {
+                        if !self.set_positions.is_empty() {
+                            return None;
+                        }
+                        item.week_number
+                    } else if self.set_positions.len() == 1 {
+                        self.set_positions[0]
+                    } else {
+                        return None;
+                    };
+                    if !((1..=5).contains(&week_of_month) || week_of_month == -1) {
+                        return None;
+                    }
+                    rule.monthly_schedule = Some(MonthlySchedule {
+                        day_of_month: None,
+                        monthly_day_of_week: Some(MonthlyDayOfWeek {
+                            week_of_month: week_of_month as i8,
+                            day_of_week,
+                        }),
+                    });
+                } else {
+                    if !self.set_positions.is_empty() {
+                        return None;
+                    }
+                    let date = due_date?;
+                    rule.monthly_schedule = Some(MonthlySchedule {
+                        day_of_month: Some(date.day() as i8),
+                        monthly_day_of_week: None,
+                    });
+                }
+            }
+            AppleRecurrenceFrequency::Yearly => {
+                if !self.days_of_the_week.is_empty() || !self.set_positions.is_empty() {
+                    return None;
+                }
+                if !self.months_of_the_year.is_empty() {
+                    let date = due_date?;
+                    if self.months_of_the_year != [i64::from(date.month())] {
+                        return None;
+                    }
+                }
+                if !self.days_of_the_month.is_empty() {
+                    let date = due_date?;
+                    if self.days_of_the_month != [i64::from(date.day())] {
+                        return None;
+                    }
+                }
+                rule.yearly_schedule = Some(YearlySchedule {});
+            }
+        }
+
+        rule.validate().ok()?;
+        Some(rule)
+    }
+
+    /// Converts a canonical [`RecurrenceRule`] into an EventKit recurrence specification.
+    ///
+    /// Returns `Ok(None)` for completed or unscheduled tasks.
+    pub fn from_canonical(
+        rule: &RecurrenceRule,
+        schedule: &TaskSchedule,
+        completed: bool,
+        local_tz_name: &str,
+    ) -> Result<Option<Self>> {
+        if completed || matches!(schedule, TaskSchedule::Unscheduled) {
+            return Ok(None);
+        }
+        rule.validate()?;
+        let tz = schedule_timezone(schedule, local_tz_name);
+        let end_date = rule.end_date.map(|date| {
+            let eod = date
+                .and_hms_opt(23, 59, 59)
+                .expect("23:59:59 is always a valid wall-clock time");
+            local_naive_to_utc(eod, tz)
+        });
+        let occurrence_count = if end_date.is_none() {
+            rule.count_limit
+                .filter(|&count| count > 0)
+                .map_or(0, u64::from)
+        } else {
+            0
+        };
+        let interval = i64::from(rule.effective_interval());
+
+        let mut spec = Self {
+            frequency: AppleRecurrenceFrequency::Daily,
+            interval,
+            days_of_the_week: Vec::new(),
+            days_of_the_month: Vec::new(),
+            months_of_the_year: Vec::new(),
+            weeks_of_the_year: Vec::new(),
+            days_of_the_year: Vec::new(),
+            set_positions: Vec::new(),
+            end_date,
+            occurrence_count,
+        };
+
+        if rule.daily_schedule.is_some() {
+            spec.frequency = AppleRecurrenceFrequency::Daily;
+        } else if let Some(weekly) = &rule.weekly_schedule {
+            spec.frequency = AppleRecurrenceFrequency::Weekly;
+            let mut days = weekly.days_of_week.clone();
+            days.sort();
+            days.dedup();
+            spec.days_of_the_week = days
+                .into_iter()
+                .map(|day| AppleRecurrenceDayOfWeek {
+                    weekday: day_of_week_to_ek_weekday(day),
+                    week_number: 0,
+                })
+                .collect();
+        } else if let Some(monthly) = &rule.monthly_schedule {
+            spec.frequency = AppleRecurrenceFrequency::Monthly;
+            if let Some(day) = monthly.day_of_month {
+                spec.days_of_the_month.push(i64::from(day));
+            } else if let Some(ordinal) = &monthly.monthly_day_of_week {
+                spec.days_of_the_week.push(AppleRecurrenceDayOfWeek {
+                    weekday: day_of_week_to_ek_weekday(ordinal.day_of_week),
+                    week_number: i64::from(ordinal.week_of_month),
+                });
+            }
+        } else if rule.yearly_schedule.is_some() {
+            spec.frequency = AppleRecurrenceFrequency::Yearly;
+        }
+
+        Ok(Some(spec))
+    }
+}
+
+fn schedule_timezone(schedule: &TaskSchedule, local_tz_name: &str) -> Tz {
+    match schedule {
+        TaskSchedule::Timed { timezone, .. } => timezone
+            .parse::<Tz>()
+            .unwrap_or_else(|_| resolve_tz_with_name(local_tz_name).0),
+        TaskSchedule::AllDay { .. } | TaskSchedule::Unscheduled => {
+            resolve_tz_with_name(local_tz_name).0
+        }
+    }
+}
+
+fn ek_weekday_to_day_of_week(weekday: i64) -> Option<DayOfWeek> {
+    match weekday {
+        1 => Some(DayOfWeek::Sunday),
+        2 => Some(DayOfWeek::Monday),
+        3 => Some(DayOfWeek::Tuesday),
+        4 => Some(DayOfWeek::Wednesday),
+        5 => Some(DayOfWeek::Thursday),
+        6 => Some(DayOfWeek::Friday),
+        7 => Some(DayOfWeek::Saturday),
+        _ => None,
+    }
+}
+
+fn day_of_week_to_ek_weekday(day: DayOfWeek) -> i64 {
+    match day {
+        DayOfWeek::Sunday => 1,
+        DayOfWeek::Monday => 2,
+        DayOfWeek::Tuesday => 3,
+        DayOfWeek::Wednesday => 4,
+        DayOfWeek::Thursday => 5,
+        DayOfWeek::Friday => 6,
+        DayOfWeek::Saturday => 7,
+    }
+}
+
+fn chrono_to_day_of_week(weekday: Weekday) -> DayOfWeek {
+    match weekday {
+        Weekday::Mon => DayOfWeek::Monday,
+        Weekday::Tue => DayOfWeek::Tuesday,
+        Weekday::Wed => DayOfWeek::Wednesday,
+        Weekday::Thu => DayOfWeek::Thursday,
+        Weekday::Fri => DayOfWeek::Friday,
+        Weekday::Sat => DayOfWeek::Saturday,
+        Weekday::Sun => DayOfWeek::Sunday,
     }
 }
 
@@ -472,8 +779,8 @@ impl TaskProvider for AppleRemindersProvider {
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             due_time: true,
-            recurrence_read: false,
-            recurrence_write: false,
+            recurrence_read: true,
+            recurrence_write: true,
             subtasks_read: self.resolve_subtasks_read_capability(),
             subtasks_write: false,
             delete: true,
@@ -691,24 +998,29 @@ mod macos {
 
     use block2::RcBlock;
     use chrono::{DateTime, Utc};
+    use objc2::AnyThread;
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::Bool;
     use objc2_event_kit::{
-        EKAlarm, EKAuthorizationStatus, EKCalendar, EKEntityType, EKEventStore, EKReminder,
-        EKSource, EKSourceType,
+        EKAlarm, EKAuthorizationStatus, EKCalendar, EKEntityType, EKEventStore,
+        EKRecurrenceDayOfWeek, EKRecurrenceEnd, EKRecurrenceFrequency, EKRecurrenceRule,
+        EKReminder, EKSource, EKSourceType, EKWeekday,
     };
     use objc2_foundation::{
         NSArray, NSCalendar, NSCalendarIdentifierGregorian, NSDate, NSDateComponentUndefined,
-        NSDateComponents, NSError, NSString, NSTimeZone,
+        NSDateComponents, NSError, NSNumber, NSString, NSTimeZone,
     };
     use tasktwine_core::config::SnoozeSyncMode;
     use tasktwine_core::error::{Result, TaskTwineError};
-    use tasktwine_core::model::{CanonicalTask, RemoteList, RemoteTask, TaskSchedule};
+    use tasktwine_core::model::{
+        CanonicalTask, RecurrenceRule, RemoteList, RemoteTask, TaskSchedule,
+    };
     use tasktwine_core::provider::FetchScope;
     use tokio::sync::oneshot;
 
     use super::{
-        DueComponentsSpec, EchoWindow, plan_alarm_date, provider_error, resolve_effective_schedule,
+        AppleRecurrenceDayOfWeek, AppleRecurrenceFrequency, DueComponentsSpec, EchoWindow,
+        RecurrenceRuleSpec, plan_alarm_date, provider_error, resolve_effective_schedule,
         schedules_due_equivalent, should_preserve_existing_alarm,
     };
 
@@ -767,6 +1079,7 @@ mod macos {
         completed: bool,
         completed_at: Option<DateTime<Utc>>,
         due_spec: Option<DueComponentsSpec>,
+        recurrence_spec: Option<RecurrenceRuleSpec>,
         alarm_absolute_dates: Vec<DateTime<Utc>>,
         priority: Option<u8>,
         modified_at: Option<DateTime<Utc>>,
@@ -1226,6 +1539,7 @@ mod macos {
 
         apply_fields(&reminder, task);
         apply_due_components(&reminder, &task.schedule);
+        apply_recurrence_rule(&reminder, None, &TaskSchedule::Unscheduled, task, local_tz)?;
 
         if let Some(alarm_dt) = plan_alarm_date(&task.schedule, task.completed, suppress_alarm) {
             let alarm = unsafe { EKAlarm::alarmWithAbsoluteDate(&datetime_to_nsdate(alarm_dt)) };
@@ -1260,10 +1574,18 @@ mod macos {
             .and_then(|comps| extract_due_spec(&comps))
             .and_then(|spec| spec.to_schedule(local_tz).ok())
             .unwrap_or(TaskSchedule::Unscheduled);
+        let existing_recurrence = extract_recurrence_spec(&reminder);
         let due_changed = !schedules_due_equivalent(&existing_due, &task.schedule, local_tz);
 
         apply_fields(&reminder, task);
         apply_due_components(&reminder, &task.schedule);
+        apply_recurrence_rule(
+            &reminder,
+            existing_recurrence.as_ref(),
+            &existing_due,
+            task,
+            local_tz,
+        )?;
 
         let now = Utc::now();
         let existing_alarms = collect_alarms(&reminder);
@@ -1422,6 +1744,205 @@ mod macos {
         unsafe { reminder.setDueDateComponents(Some(&comps)) };
     }
 
+    fn apply_recurrence_rule(
+        reminder: &EKReminder,
+        existing_spec: Option<&RecurrenceRuleSpec>,
+        existing_due: &TaskSchedule,
+        task: &CanonicalTask,
+        local_tz: &str,
+    ) -> Result<()> {
+        if task.completed {
+            unsafe { reminder.setRecurrenceRules(None) };
+            return Ok(());
+        }
+
+        if let Some(spec) = existing_spec {
+            let existing_canonical = spec.to_canonical(existing_due, local_tz);
+            if existing_canonical.is_none() && task.recurrence.is_none() {
+                return Ok(());
+            }
+            let target_canonical = spec.to_canonical(&task.schedule, local_tz);
+            if target_canonical.as_ref().map(RecurrenceRule::normalized)
+                == task.recurrence.as_ref().map(RecurrenceRule::normalized)
+            {
+                return Ok(());
+            }
+        }
+
+        match task.recurrence.as_ref() {
+            Some(rule) => {
+                if let Some(spec) = RecurrenceRuleSpec::from_canonical(
+                    rule,
+                    &task.schedule,
+                    task.completed,
+                    local_tz,
+                )? {
+                    let ek_rule = build_ek_recurrence_rule(&spec);
+                    let rules = NSArray::from_slice(&[ek_rule.as_ref()]);
+                    unsafe { reminder.setRecurrenceRules(Some(&rules)) };
+                } else {
+                    unsafe { reminder.setRecurrenceRules(None) };
+                }
+            }
+            None => unsafe { reminder.setRecurrenceRules(None) },
+        }
+        Ok(())
+    }
+
+    fn build_ek_recurrence_rule(spec: &RecurrenceRuleSpec) -> Retained<EKRecurrenceRule> {
+        let freq = match spec.frequency {
+            AppleRecurrenceFrequency::Daily => EKRecurrenceFrequency::Daily,
+            AppleRecurrenceFrequency::Weekly => EKRecurrenceFrequency::Weekly,
+            AppleRecurrenceFrequency::Monthly => EKRecurrenceFrequency::Monthly,
+            AppleRecurrenceFrequency::Yearly => EKRecurrenceFrequency::Yearly,
+        };
+        let end = if let Some(end_dt) = spec.end_date {
+            let ns_date = datetime_to_nsdate(end_dt);
+            Some(unsafe { EKRecurrenceEnd::recurrenceEndWithEndDate(&ns_date) })
+        } else if spec.occurrence_count > 0 {
+            Some(unsafe {
+                EKRecurrenceEnd::recurrenceEndWithOccurrenceCount(spec.occurrence_count as usize)
+            })
+        } else {
+            None
+        };
+
+        if spec.days_of_the_week.is_empty()
+            && spec.days_of_the_month.is_empty()
+            && spec.months_of_the_year.is_empty()
+            && spec.weeks_of_the_year.is_empty()
+            && spec.days_of_the_year.is_empty()
+            && spec.set_positions.is_empty()
+        {
+            return unsafe {
+                EKRecurrenceRule::initRecurrenceWithFrequency_interval_end(
+                    EKRecurrenceRule::alloc(),
+                    freq,
+                    spec.interval as isize,
+                    end.as_deref(),
+                )
+            };
+        }
+
+        let days_vec: Vec<Retained<EKRecurrenceDayOfWeek>> = spec
+            .days_of_the_week
+            .iter()
+            .map(|item| {
+                let weekday = EKWeekday(item.weekday as isize);
+                if item.week_number == 0 {
+                    unsafe { EKRecurrenceDayOfWeek::dayOfWeek(weekday) }
+                } else {
+                    unsafe {
+                        EKRecurrenceDayOfWeek::dayOfWeek_weekNumber(
+                            weekday,
+                            item.week_number as isize,
+                        )
+                    }
+                }
+            })
+            .collect();
+        let days_arr = (!days_vec.is_empty()).then(|| {
+            let refs: Vec<&EKRecurrenceDayOfWeek> = days_vec.iter().map(Retained::as_ref).collect();
+            NSArray::from_slice(&refs)
+        });
+
+        let ns_numbers = |values: &[i64]| -> Option<Retained<NSArray<NSNumber>>> {
+            if values.is_empty() {
+                return None;
+            }
+            let objs: Vec<Retained<NSNumber>> = values
+                .iter()
+                .map(|&v| NSNumber::new_isize(v as isize))
+                .collect();
+            let refs: Vec<&NSNumber> = objs.iter().map(Retained::as_ref).collect();
+            Some(NSArray::from_slice(&refs))
+        };
+
+        let month_days = ns_numbers(&spec.days_of_the_month);
+        let months = ns_numbers(&spec.months_of_the_year);
+        let weeks_of_year = ns_numbers(&spec.weeks_of_the_year);
+        let days_of_year = ns_numbers(&spec.days_of_the_year);
+        let set_positions = ns_numbers(&spec.set_positions);
+
+        unsafe {
+            EKRecurrenceRule::initRecurrenceWithFrequency_interval_daysOfTheWeek_daysOfTheMonth_monthsOfTheYear_weeksOfTheYear_daysOfTheYear_setPositions_end(
+                EKRecurrenceRule::alloc(),
+                freq,
+                spec.interval as isize,
+                days_arr.as_deref(),
+                month_days.as_deref(),
+                months.as_deref(),
+                weeks_of_year.as_deref(),
+                days_of_year.as_deref(),
+                set_positions.as_deref(),
+                end.as_deref(),
+            )
+        }
+    }
+
+    fn extract_recurrence_spec(reminder: &EKReminder) -> Option<RecurrenceRuleSpec> {
+        let rules = unsafe { reminder.recurrenceRules() }?;
+        if rules.count() == 0 {
+            return None;
+        }
+        let rule = rules.objectAtIndex(0);
+        let frequency = match unsafe { rule.frequency() } {
+            EKRecurrenceFrequency::Daily => AppleRecurrenceFrequency::Daily,
+            EKRecurrenceFrequency::Weekly => AppleRecurrenceFrequency::Weekly,
+            EKRecurrenceFrequency::Monthly => AppleRecurrenceFrequency::Monthly,
+            EKRecurrenceFrequency::Yearly => AppleRecurrenceFrequency::Yearly,
+            _ => return None,
+        };
+        let interval = unsafe { rule.interval() } as i64;
+        let days_of_the_week = unsafe { rule.daysOfTheWeek() }
+            .map(|arr| {
+                (0..arr.count())
+                    .map(|i| {
+                        let d = arr.objectAtIndex(i);
+                        AppleRecurrenceDayOfWeek {
+                            weekday: unsafe { d.dayOfTheWeek() }.0 as i64,
+                            week_number: unsafe { d.weekNumber() } as i64,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let read_numbers = |arr: Option<Retained<NSArray<NSNumber>>>| -> Vec<i64> {
+            arr.map(|items| {
+                (0..items.count())
+                    .map(|i| items.objectAtIndex(i).as_isize() as i64)
+                    .collect()
+            })
+            .unwrap_or_default()
+        };
+        let days_of_the_month = read_numbers(unsafe { rule.daysOfTheMonth() });
+        let months_of_the_year = read_numbers(unsafe { rule.monthsOfTheYear() });
+        let weeks_of_the_year = read_numbers(unsafe { rule.weeksOfTheYear() });
+        let days_of_the_year = read_numbers(unsafe { rule.daysOfTheYear() });
+        let set_positions = read_numbers(unsafe { rule.setPositions() });
+
+        let (end_date, occurrence_count) = match unsafe { rule.recurrenceEnd() } {
+            Some(end) => (
+                unsafe { end.endDate() }.and_then(|d| nsdate_to_datetime(&d)),
+                unsafe { end.occurrenceCount() } as u64,
+            ),
+            None => (None, 0),
+        };
+
+        Some(RecurrenceRuleSpec {
+            frequency,
+            interval,
+            days_of_the_week,
+            days_of_the_month,
+            months_of_the_year,
+            weeks_of_the_year,
+            days_of_the_year,
+            set_positions,
+            end_date,
+            occurrence_count,
+        })
+    }
+
     fn collect_alarms(reminder: &EKReminder) -> Vec<Retained<EKAlarm>> {
         let Some(alarms) = (unsafe { reminder.alarms() }) else {
             return Vec::new();
@@ -1449,6 +1970,7 @@ mod macos {
         let completed_at =
             unsafe { reminder.completionDate() }.and_then(|d| nsdate_to_datetime(&d));
         let due_spec = unsafe { reminder.dueDateComponents() }.and_then(|c| extract_due_spec(&c));
+        let recurrence_spec = extract_recurrence_spec(reminder);
 
         let mut alarm_absolute_dates = Vec::new();
         if let Some(alarms) = unsafe { reminder.alarms() } {
@@ -1479,6 +2001,7 @@ mod macos {
             completed,
             completed_at,
             due_spec,
+            recurrence_spec,
             alarm_absolute_dates,
             priority,
             modified_at,
@@ -1501,6 +2024,13 @@ mod macos {
             snooze_sync_mode,
             local_tz,
         );
+        let recurrence = if raw.completed {
+            None
+        } else {
+            raw.recurrence_spec
+                .as_ref()
+                .and_then(|spec| spec.to_canonical(&due_schedule, local_tz))
+        };
 
         RemoteTask {
             remote_id: raw.remote_id,
@@ -1511,7 +2041,7 @@ mod macos {
             completed_at: raw.completed_at,
             schedule,
             deadline_date: None,
-            recurrence: None,
+            recurrence,
             starred: false,
             priority: raw.priority,
             remote_parent_id: None,
@@ -1915,7 +2445,309 @@ mod tests {
             AppleRemindersProvider::new(SubtasksSqliteMode::Off, SnoozeSyncMode::Reschedule);
         assert_eq!(provider.id(), "apple");
         assert_eq!(provider.kind(), ProviderKind::Apple);
+        assert!(provider.capabilities().recurrence_read);
+        assert!(provider.capabilities().recurrence_write);
         assert!(!provider.capabilities().subtasks_read);
         assert!(!provider.is_within_echo_window(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn recurrence_rule_spec_round_trips_daily_with_end_date_and_timezones() {
+        let msk_schedule = TaskSchedule::Timed {
+            date: NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+            time: NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+            timezone: "Europe/Moscow".to_string(),
+        };
+        let daily_end = RecurrenceRule {
+            interval: Some(1),
+            end_date: NaiveDate::from_ymd_opt(2027, 1, 11),
+            daily_schedule: Some(DailySchedule {}),
+            ..Default::default()
+        };
+
+        // Matches Apple Reminders timestamp for 2027-01-11 14:28:36 GMT+03:00.
+        let apple_spec = RecurrenceRuleSpec {
+            frequency: AppleRecurrenceFrequency::Daily,
+            interval: 1,
+            days_of_the_week: Vec::new(),
+            days_of_the_month: Vec::new(),
+            months_of_the_year: Vec::new(),
+            weeks_of_the_year: Vec::new(),
+            days_of_the_year: Vec::new(),
+            set_positions: Vec::new(),
+            end_date: Some(utc(2027, 1, 11, 11, 28, 36)),
+            occurrence_count: 0,
+        };
+        assert_eq!(
+            apple_spec.to_canonical(&msk_schedule, "Europe/Moscow"),
+            Some(daily_end.clone())
+        );
+
+        let encoded =
+            RecurrenceRuleSpec::from_canonical(&daily_end, &msk_schedule, false, "Europe/Moscow")
+                .unwrap()
+                .unwrap();
+        assert_eq!(encoded.end_date, Some(utc(2027, 1, 11, 20, 59, 59)));
+        assert_eq!(
+            encoded.to_canonical(&msk_schedule, "Europe/Moscow"),
+            Some(daily_end.clone())
+        );
+
+        // Negative UTC offset timezone preserves exact end date on round-trip.
+        let ny_schedule = TaskSchedule::Timed {
+            date: NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+            time: NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+            timezone: "America/New_York".to_string(),
+        };
+        let ny_encoded =
+            RecurrenceRuleSpec::from_canonical(&daily_end, &ny_schedule, false, "America/New_York")
+                .unwrap()
+                .unwrap();
+        assert_eq!(ny_encoded.end_date, Some(utc(2027, 1, 12, 4, 59, 59)));
+        assert_eq!(
+            ny_encoded.to_canonical(&ny_schedule, "America/New_York"),
+            Some(daily_end.clone())
+        );
+
+        // Completed and unscheduled tasks omit recurrence.
+        assert_eq!(
+            RecurrenceRuleSpec::from_canonical(&daily_end, &msk_schedule, true, "Europe/Moscow")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            RecurrenceRuleSpec::from_canonical(
+                &daily_end,
+                &TaskSchedule::Unscheduled,
+                false,
+                "Europe/Moscow"
+            )
+            .unwrap(),
+            None
+        );
+
+        // Occurrence count round-trips when end_date is absent.
+        let counted = RecurrenceRule {
+            interval: Some(3),
+            count_limit: Some(7),
+            daily_schedule: Some(DailySchedule {}),
+            ..Default::default()
+        };
+        let counted_spec =
+            RecurrenceRuleSpec::from_canonical(&counted, &msk_schedule, false, "Europe/Moscow")
+                .unwrap()
+                .unwrap();
+        assert_eq!(counted_spec.end_date, None);
+        assert_eq!(counted_spec.occurrence_count, 7);
+        assert_eq!(
+            counted_spec.to_canonical(&msk_schedule, "Europe/Moscow"),
+            Some(counted)
+        );
+    }
+
+    #[test]
+    fn recurrence_rule_spec_handles_weekly_monthly_yearly_and_unsupported_rules() {
+        // 2026-12-31 is a Thursday.
+        let schedule = TaskSchedule::AllDay {
+            date: NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+        };
+
+        // Weekly explicit unsorted weekdays normalize to sorted order.
+        let weekly = RecurrenceRule {
+            interval: Some(2),
+            weekly_schedule: Some(WeeklySchedule {
+                days_of_week: vec![DayOfWeek::Friday, DayOfWeek::Monday],
+            }),
+            ..Default::default()
+        };
+        let weekly_spec =
+            RecurrenceRuleSpec::from_canonical(&weekly, &schedule, false, "Europe/Moscow")
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            weekly_spec.days_of_the_week,
+            vec![
+                AppleRecurrenceDayOfWeek {
+                    weekday: 2,
+                    week_number: 0,
+                },
+                AppleRecurrenceDayOfWeek {
+                    weekday: 6,
+                    week_number: 0,
+                },
+            ]
+        );
+        assert_eq!(
+            weekly_spec.to_canonical(&schedule, "Europe/Moscow"),
+            Some(RecurrenceRule {
+                interval: Some(2),
+                weekly_schedule: Some(WeeklySchedule {
+                    days_of_week: vec![DayOfWeek::Monday, DayOfWeek::Friday],
+                }),
+                ..Default::default()
+            })
+        );
+
+        // Weekly with empty days falls back to due date weekday (Thursday = 5).
+        let weekly_empty_spec = RecurrenceRuleSpec {
+            frequency: AppleRecurrenceFrequency::Weekly,
+            interval: 1,
+            days_of_the_week: Vec::new(),
+            days_of_the_month: Vec::new(),
+            months_of_the_year: Vec::new(),
+            weeks_of_the_year: Vec::new(),
+            days_of_the_year: Vec::new(),
+            set_positions: Vec::new(),
+            end_date: None,
+            occurrence_count: 0,
+        };
+        assert_eq!(
+            weekly_empty_spec.to_canonical(&schedule, "Europe/Moscow"),
+            Some(RecurrenceRule {
+                interval: Some(1),
+                weekly_schedule: Some(WeeklySchedule {
+                    days_of_week: vec![DayOfWeek::Thursday],
+                }),
+                ..Default::default()
+            })
+        );
+
+        // Monthly day_of_month 15 and -1, plus empty fallback to due day (31).
+        for day in [15i8, -1i8] {
+            let monthly = RecurrenceRule {
+                interval: Some(1),
+                monthly_schedule: Some(MonthlySchedule {
+                    day_of_month: Some(day),
+                    monthly_day_of_week: None,
+                }),
+                ..Default::default()
+            };
+            let spec =
+                RecurrenceRuleSpec::from_canonical(&monthly, &schedule, false, "Europe/Moscow")
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(spec.days_of_the_month, vec![i64::from(day)]);
+            assert_eq!(spec.to_canonical(&schedule, "Europe/Moscow"), Some(monthly));
+        }
+
+        let monthly_empty = RecurrenceRuleSpec {
+            frequency: AppleRecurrenceFrequency::Monthly,
+            interval: 1,
+            days_of_the_week: Vec::new(),
+            days_of_the_month: Vec::new(),
+            months_of_the_year: Vec::new(),
+            weeks_of_the_year: Vec::new(),
+            days_of_the_year: Vec::new(),
+            set_positions: Vec::new(),
+            end_date: None,
+            occurrence_count: 0,
+        };
+        assert_eq!(
+            monthly_empty.to_canonical(&schedule, "Europe/Moscow"),
+            Some(RecurrenceRule {
+                interval: Some(1),
+                monthly_schedule: Some(MonthlySchedule {
+                    day_of_month: Some(31),
+                    monthly_day_of_week: None,
+                }),
+                ..Default::default()
+            })
+        );
+
+        // Monthly ordinal weekday via week_number and via set_positions.
+        let ordinal = RecurrenceRule {
+            interval: Some(1),
+            monthly_schedule: Some(MonthlySchedule {
+                day_of_month: None,
+                monthly_day_of_week: Some(MonthlyDayOfWeek {
+                    week_of_month: -1,
+                    day_of_week: DayOfWeek::Friday,
+                }),
+            }),
+            ..Default::default()
+        };
+        let ord_spec =
+            RecurrenceRuleSpec::from_canonical(&ordinal, &schedule, false, "Europe/Moscow")
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            ord_spec.to_canonical(&schedule, "Europe/Moscow"),
+            Some(ordinal.clone())
+        );
+
+        let ord_setpos = RecurrenceRuleSpec {
+            frequency: AppleRecurrenceFrequency::Monthly,
+            interval: 1,
+            days_of_the_week: vec![AppleRecurrenceDayOfWeek {
+                weekday: 6,
+                week_number: 0,
+            }],
+            days_of_the_month: Vec::new(),
+            months_of_the_year: Vec::new(),
+            weeks_of_the_year: Vec::new(),
+            days_of_the_year: Vec::new(),
+            set_positions: vec![-1],
+            end_date: None,
+            occurrence_count: 0,
+        };
+        assert_eq!(
+            ord_setpos.to_canonical(&schedule, "Europe/Moscow"),
+            Some(ordinal)
+        );
+
+        // Yearly simple and matching month/day.
+        let yearly = RecurrenceRule {
+            interval: Some(1),
+            yearly_schedule: Some(YearlySchedule {}),
+            ..Default::default()
+        };
+        let yearly_spec =
+            RecurrenceRuleSpec::from_canonical(&yearly, &schedule, false, "Europe/Moscow")
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            yearly_spec.to_canonical(&schedule, "Europe/Moscow"),
+            Some(yearly.clone())
+        );
+
+        let yearly_matching = RecurrenceRuleSpec {
+            months_of_the_year: vec![12],
+            days_of_the_month: vec![31],
+            ..yearly_spec.clone()
+        };
+        assert_eq!(
+            yearly_matching.to_canonical(&schedule, "Europe/Moscow"),
+            Some(yearly)
+        );
+
+        // Unsupported complex rules return None.
+        let multi_month_days = RecurrenceRuleSpec {
+            frequency: AppleRecurrenceFrequency::Monthly,
+            interval: 1,
+            days_of_the_week: Vec::new(),
+            days_of_the_month: vec![1, 15],
+            months_of_the_year: Vec::new(),
+            weeks_of_the_year: Vec::new(),
+            days_of_the_year: Vec::new(),
+            set_positions: Vec::new(),
+            end_date: None,
+            occurrence_count: 0,
+        };
+        assert_eq!(
+            multi_month_days.to_canonical(&schedule, "Europe/Moscow"),
+            None
+        );
+
+        let yearly_ordinal = RecurrenceRuleSpec {
+            days_of_the_week: vec![AppleRecurrenceDayOfWeek {
+                weekday: 2,
+                week_number: 1,
+            }],
+            ..yearly_spec
+        };
+        assert_eq!(
+            yearly_ordinal.to_canonical(&schedule, "Europe/Moscow"),
+            None
+        );
     }
 }

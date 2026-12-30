@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, TaskTwineError};
-use crate::model::{CanonicalTask, RemoteList, RemoteTask};
+use crate::model::{CanonicalTask, RecurrenceRule, RemoteList, RemoteTask};
 
 /// Supported task backend families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -113,6 +113,28 @@ pub trait TaskProvider: Send + Sync {
         remote_parent_id: Option<&str>,
         suppress_alarm: bool,
     ) -> Result<RemoteTask>;
+
+    /// Updates an existing remote task, supplying the previously observed remote recurrence rule
+    /// so providers can distinguish single-occurrence edits, series edits, and recurrence mode changes.
+    async fn update_task_with_prev_recurrence(
+        &self,
+        list_id: &str,
+        remote_task_id: &str,
+        task: &CanonicalTask,
+        prev_recurrence: Option<&RecurrenceRule>,
+        remote_parent_id: Option<&str>,
+        suppress_alarm: bool,
+    ) -> Result<RemoteTask> {
+        let _ = prev_recurrence;
+        self.update_task(
+            list_id,
+            remote_task_id,
+            task,
+            remote_parent_id,
+            suppress_alarm,
+        )
+        .await
+    }
 
     /// Marks a remote task completed or incomplete.
     async fn set_completed(

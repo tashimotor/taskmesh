@@ -809,6 +809,16 @@ impl SyncEngine {
             canonical_map.insert(canonical_id, canonical);
         }
 
+        // Pass 3.5: prevent duplicate recurring tasks when either provider rolls over occurrences.
+        let planned_writes = resolve_recurring_rollover_writes(
+            &endpoints,
+            &canonical_map,
+            &bindings_by_canonical,
+            &local_tombstones,
+            &planned_deletes,
+            planned_writes,
+        );
+
         // Pass 4: evaluate mass-delete circuit breaker before mutating any provider or store.
         let planned_delete_count = planned_deletes.len();
         let ratio_exceeded = active_group_size >= RATIO_GUARD_MIN_GROUP_SIZE
@@ -1042,8 +1052,16 @@ impl SyncEngine {
 
         for (ep_idx, mut ops) in by_endpoint {
             let ep = &endpoints[ep_idx];
-            let ids: Vec<String> = ops.keys().cloned().collect();
-            let ordered_ids = topological_sort(&ids, canonical_map, broken_cycle_edges);
+            let mut primary_ids = Vec::new();
+            let mut rollover_ids = Vec::new();
+            for (id, op) in &ops {
+                if matches!(op, WriteOp::CreateOrBindRollover) {
+                    rollover_ids.push(id.clone());
+                } else {
+                    primary_ids.push(id.clone());
+                }
+            }
+            let ordered_ids = topological_sort(&primary_ids, canonical_map, broken_cycle_edges);
 
             for canonical_id in ordered_ids {
                 let op = ops.remove(&canonical_id).expect("write op must exist");
@@ -1186,30 +1204,31 @@ impl SyncEngine {
                         } else {
                             prev_resolved_parent.as_deref()
                         };
-                        let observed_fields = observed_projection_hash_with_completed(
+                        let include_recurrence = !canonical.completed;
+                        let observed_fields = observed_projection_hash_inner(
                             &prev_remote,
                             prev_resolved_parent.as_deref(),
                             ep,
                             false,
+                            include_recurrence,
                         );
-                        let expected_fields = expected_projection_hash(
+                        let expected_fields = expected_projection_hash_inner(
                             canonical,
                             prev_remote.recurrence.as_ref(),
                             desired_parent,
                             ep,
                             false,
+                            include_recurrence,
                         );
                         let fields_differ = observed_fields != expected_fields;
                         let completion_differs = prev_remote.completed != canonical.completed;
-                        let reopen_blocked = completion_differs
-                            && prev_remote.completed
-                            && !canonical.completed
-                            && !ep.caps.reopen;
 
                         if !fields_differ && !completion_differs {
                             continue;
                         }
 
+                        let mut current_remote_id = remote_task_id;
+                        let mut current_completed = prev_remote.completed;
                         let mut last_modified = prev_remote.modified_at;
                         let mut last_remote_parent = prev_remote.remote_parent_id.clone();
                         let mut last_resolved_parent = prev_resolved_parent;
@@ -1219,14 +1238,36 @@ impl SyncEngine {
                             if !dry_run {
                                 let updated = ep
                                     .provider
-                                    .update_task(
+                                    .update_task_with_prev_recurrence(
                                         &ep.list_id,
-                                        &remote_task_id,
+                                        &current_remote_id,
                                         canonical,
+                                        prev_remote.recurrence.as_ref(),
                                         remote_parent_id,
                                         canonical.completed,
                                     )
                                     .await?;
+                                if updated.remote_id != current_remote_id {
+                                    remote_to_canonical.remove(&(
+                                        ep.provider_id.clone(),
+                                        ep.list_id.clone(),
+                                        current_remote_id,
+                                    ));
+                                    current_remote_id = updated.remote_id.clone();
+                                    target_remote_ids.insert(
+                                        (ep.index, canonical_id.clone()),
+                                        current_remote_id.clone(),
+                                    );
+                                    remote_to_canonical.insert(
+                                        (
+                                            ep.provider_id.clone(),
+                                            ep.list_id.clone(),
+                                            current_remote_id.clone(),
+                                        ),
+                                        canonical_id.clone(),
+                                    );
+                                }
+                                current_completed = updated.completed;
                                 last_modified = updated.modified_at.or(last_modified);
                                 last_remote_parent = updated.remote_parent_id;
                                 last_resolved_parent = resolve_parent_id(
@@ -1235,21 +1276,21 @@ impl SyncEngine {
                                     remote_to_canonical,
                                 );
                                 last_recurrence = updated.recurrence;
-                                // Persist the field update immediately with prev_remote.completed so a
+                                // Persist the field update immediately with current_completed so a
                                 // blocked reopen or failing set_completed cannot leave a stale binding hash.
                                 let post_update_hash = expected_projection_hash(
                                     canonical,
                                     last_recurrence.as_ref(),
                                     last_resolved_parent.as_deref(),
                                     ep,
-                                    prev_remote.completed,
+                                    current_completed,
                                 );
                                 self.store.upsert_binding(&ProviderBinding {
                                     group_id: group.id.clone(),
                                     canonical_id: canonical_id.clone(),
                                     provider_id: ep.provider_id.clone(),
                                     list_id: ep.list_id.clone(),
-                                    remote_task_id: remote_task_id.clone(),
+                                    remote_task_id: current_remote_id.clone(),
                                     remote_parent_id: last_remote_parent.clone(),
                                     content_hash: Some(post_update_hash),
                                     remote_modified_at: last_modified,
@@ -1267,6 +1308,11 @@ impl SyncEngine {
                             );
                         }
 
+                        let post_completion_differs = current_completed != canonical.completed;
+                        let reopen_blocked = post_completion_differs
+                            && current_completed
+                            && !canonical.completed
+                            && !ep.caps.reopen;
                         if reopen_blocked {
                             report.skipped += 1;
                             let message = format!(
@@ -1281,13 +1327,13 @@ impl SyncEngine {
                                     message,
                                 },
                             );
-                        } else if completion_differs {
+                        } else if post_completion_differs {
                             if !dry_run {
                                 let completed_remote = ep
                                     .provider
                                     .set_completed(
                                         &ep.list_id,
-                                        &remote_task_id,
+                                        &current_remote_id,
                                         canonical.completed,
                                     )
                                     .await?;
@@ -1304,7 +1350,7 @@ impl SyncEngine {
                                     canonical_id: canonical_id.clone(),
                                     provider_id: ep.provider_id.clone(),
                                     list_id: ep.list_id.clone(),
-                                    remote_task_id,
+                                    remote_task_id: current_remote_id,
                                     remote_parent_id: last_remote_parent,
                                     content_hash: Some(post_complete_hash),
                                     remote_modified_at: last_modified,
@@ -1326,6 +1372,194 @@ impl SyncEngine {
                                 },
                             );
                         }
+                    }
+                    WriteOp::CreateOrBindRollover => {
+                        unreachable!("rollover ops are handled after primary ops")
+                    }
+                }
+            }
+
+            if !rollover_ids.is_empty() && !dry_run {
+                rollover_ids.sort();
+                let fetched = ep
+                    .provider
+                    .fetch_tasks(
+                        &ep.list_id,
+                        FetchScope::Incremental {
+                            completed_since: Utc::now(),
+                        },
+                    )
+                    .await?;
+                let mut candidates: Vec<RemoteTask> = fetched
+                    .into_iter()
+                    .filter(|rt| {
+                        !rt.deleted
+                            && !rt.completed
+                            && !remote_to_canonical.contains_key(&(
+                                ep.provider_id.clone(),
+                                ep.list_id.clone(),
+                                rt.remote_id.clone(),
+                            ))
+                    })
+                    .collect();
+                candidates.sort_by(|a, b| a.remote_id.cmp(&b.remote_id));
+                let mut consumed_remote_ids = HashSet::new();
+
+                for canonical_id in rollover_ids {
+                    let canonical = canonical_map
+                        .get(&canonical_id)
+                        .expect("canonical task must exist");
+                    let target_key = canonical_dedup_key(canonical);
+                    let target_title = normalize_title(&canonical.title);
+                    let target_time = schedule_time_of_day(&canonical.schedule);
+
+                    let matched_idx = candidates
+                        .iter()
+                        .position(|rt| {
+                            !consumed_remote_ids.contains(&rt.remote_id)
+                                && DedupKey::from_remote(rt) == target_key
+                        })
+                        .or_else(|| {
+                            let cand_rule = canonical.recurrence.as_ref()?;
+                            candidates.iter().position(|rt| {
+                                !consumed_remote_ids.contains(&rt.remote_id)
+                                    && normalize_title(&rt.title) == target_title
+                                    && schedule_time_of_day(&rt.schedule) == target_time
+                                    && rt
+                                        .recurrence
+                                        .as_ref()
+                                        .is_some_and(|r| cand_rule.same_series_pattern(r))
+                            })
+                        });
+
+                    let Some(idx) = matched_idx else {
+                        // Leave unbound so a subsequent poll binds the delayed rollover occurrence.
+                        continue;
+                    };
+
+                    let spawned = &candidates[idx];
+                    consumed_remote_ids.insert(spawned.remote_id.clone());
+                    target_remote_ids
+                        .insert((ep.index, canonical_id.clone()), spawned.remote_id.clone());
+                    remote_to_canonical.insert(
+                        (
+                            ep.provider_id.clone(),
+                            ep.list_id.clone(),
+                            spawned.remote_id.clone(),
+                        ),
+                        canonical_id.clone(),
+                    );
+                    let resolved_parent = resolve_parent_id(
+                        ep,
+                        spawned.remote_parent_id.as_deref(),
+                        remote_to_canonical,
+                    );
+                    let observed_hash =
+                        observed_projection_hash(spawned, resolved_parent.as_deref(), ep);
+                    let in_cycle_break = broken_cycle_edges.contains(&canonical_id);
+                    let expected_parent = if ep.caps.subtasks_read && ep.caps.subtasks_write {
+                        if in_cycle_break {
+                            resolved_parent.as_deref()
+                        } else {
+                            canonical.parent_id.as_deref()
+                        }
+                    } else {
+                        resolved_parent.as_deref()
+                    };
+                    let expected_hash = expected_projection_hash(
+                        canonical,
+                        spawned.recurrence.as_ref(),
+                        expected_parent,
+                        ep,
+                        canonical.completed,
+                    );
+                    if observed_hash == expected_hash {
+                        self.store.upsert_binding(&ProviderBinding {
+                            group_id: group.id.clone(),
+                            canonical_id: canonical_id.clone(),
+                            provider_id: ep.provider_id.clone(),
+                            list_id: ep.list_id.clone(),
+                            remote_task_id: spawned.remote_id.clone(),
+                            remote_parent_id: spawned.remote_parent_id.clone(),
+                            content_hash: Some(expected_hash),
+                            remote_modified_at: spawned.modified_at,
+                            last_synced_at: Some(Utc::now()),
+                        })?;
+                    } else {
+                        let remote_parent_id = if ep.caps.subtasks_write && !in_cycle_break {
+                            canonical
+                                .parent_id
+                                .as_deref()
+                                .filter(|pid| *pid != canonical.id.as_str())
+                                .and_then(|pid| target_remote_ids.get(&(ep.index, pid.to_string())))
+                                .map(String::as_str)
+                        } else {
+                            None
+                        };
+                        let updated = ep
+                            .provider
+                            .update_task_with_prev_recurrence(
+                                &ep.list_id,
+                                &spawned.remote_id,
+                                canonical,
+                                spawned.recurrence.as_ref(),
+                                remote_parent_id,
+                                canonical.completed,
+                            )
+                            .await?;
+                        let mut current_remote_id = spawned.remote_id.clone();
+                        if updated.remote_id != current_remote_id {
+                            remote_to_canonical.remove(&(
+                                ep.provider_id.clone(),
+                                ep.list_id.clone(),
+                                current_remote_id,
+                            ));
+                            current_remote_id = updated.remote_id.clone();
+                            target_remote_ids.insert(
+                                (ep.index, canonical_id.clone()),
+                                current_remote_id.clone(),
+                            );
+                            remote_to_canonical.insert(
+                                (
+                                    ep.provider_id.clone(),
+                                    ep.list_id.clone(),
+                                    current_remote_id.clone(),
+                                ),
+                                canonical_id.clone(),
+                            );
+                        }
+                        let updated_parent = resolve_parent_id(
+                            ep,
+                            updated.remote_parent_id.as_deref(),
+                            remote_to_canonical,
+                        );
+                        let post_hash = expected_projection_hash(
+                            canonical,
+                            updated.recurrence.as_ref(),
+                            updated_parent.as_deref(),
+                            ep,
+                            updated.completed,
+                        );
+                        self.store.upsert_binding(&ProviderBinding {
+                            group_id: group.id.clone(),
+                            canonical_id: canonical_id.clone(),
+                            provider_id: ep.provider_id.clone(),
+                            list_id: ep.list_id.clone(),
+                            remote_task_id: current_remote_id,
+                            remote_parent_id: updated.remote_parent_id,
+                            content_hash: Some(post_hash),
+                            remote_modified_at: updated.modified_at.or(spawned.modified_at),
+                            last_synced_at: Some(Utc::now()),
+                        })?;
+                        report.updated += 1;
+                        self.emit(
+                            report,
+                            SyncEvent::TaskUpdated {
+                                group_id: group.id.clone(),
+                                canonical_id: canonical_id.clone(),
+                                provider_id: ep.provider_id.clone(),
+                            },
+                        );
                     }
                 }
             }
@@ -1473,6 +1707,7 @@ struct PlannedWrite {
 
 enum WriteOp {
     Create,
+    CreateOrBindRollover,
     Update {
         remote_task_id: String,
         prev_remote: Box<RemoteTask>,
@@ -1688,16 +1923,23 @@ fn observed_projection_hash(
     resolved_parent_id: Option<&str>,
     ep: &EndpointCtx,
 ) -> String {
-    observed_projection_hash_with_completed(remote, resolved_parent_id, ep, remote.completed)
+    observed_projection_hash_inner(
+        remote,
+        resolved_parent_id,
+        ep,
+        remote.completed,
+        !remote.completed,
+    )
 }
 
-fn observed_projection_hash_with_completed(
+fn observed_projection_hash_inner(
     remote: &RemoteTask,
     resolved_parent_id: Option<&str>,
     ep: &EndpointCtx,
     completed: bool,
+    include_recurrence: bool,
 ) -> String {
-    projection_hash(
+    projection_hash_inner(
         &remote.title,
         remote.notes.as_deref(),
         completed,
@@ -1709,6 +1951,7 @@ fn observed_projection_hash_with_completed(
         resolved_parent_id,
         ep.caps,
         ep.kind,
+        include_recurrence,
     )
 }
 
@@ -1718,6 +1961,24 @@ fn expected_projection_hash(
     prev_remote_parent: Option<&str>,
     ep: &EndpointCtx,
     completed: bool,
+) -> String {
+    expected_projection_hash_inner(
+        canonical,
+        prev_remote_recurrence,
+        prev_remote_parent,
+        ep,
+        completed,
+        !completed,
+    )
+}
+
+fn expected_projection_hash_inner(
+    canonical: &CanonicalTask,
+    prev_remote_recurrence: Option<&RecurrenceRule>,
+    prev_remote_parent: Option<&str>,
+    ep: &EndpointCtx,
+    completed: bool,
+    include_recurrence: bool,
 ) -> String {
     let recurrence = if ep.caps.recurrence_read && ep.caps.recurrence_write {
         canonical.recurrence.as_ref()
@@ -1729,7 +1990,7 @@ fn expected_projection_hash(
     } else {
         None
     };
-    projection_hash(
+    projection_hash_inner(
         &canonical.title,
         canonical.notes.as_deref(),
         completed,
@@ -1741,11 +2002,12 @@ fn expected_projection_hash(
         parent_id,
         ep.caps,
         ep.kind,
+        include_recurrence,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn projection_hash(
+fn projection_hash_inner(
     title: &str,
     notes: Option<&str>,
     completed: bool,
@@ -1757,6 +2019,7 @@ fn projection_hash(
     canonical_parent_id: Option<&str>,
     caps: ProviderCapabilities,
     kind: ProviderKind,
+    include_recurrence: bool,
 ) -> String {
     let projected_schedule = if caps.due_time {
         match schedule {
@@ -1785,6 +2048,15 @@ fn projection_hash(
         }
     };
 
+    let normalized_recurrence = if include_recurrence
+        && caps.recurrence_read
+        && !matches!(schedule, TaskSchedule::Unscheduled)
+    {
+        recurrence.map(RecurrenceRule::normalized)
+    } else {
+        None
+    };
+
     let projection = Projection {
         title,
         notes: notes.filter(|s| !s.is_empty()),
@@ -1794,7 +2066,7 @@ fn projection_hash(
             .then_some(deadline_date)
             .flatten()
             .map(|d| d.format("%Y-%m-%d").to_string()),
-        recurrence: caps.recurrence_read.then_some(recurrence).flatten(),
+        recurrence: normalized_recurrence.as_ref(),
         starred: caps.starred.then_some(starred),
         priority: caps.priority.then_some(priority).flatten(),
         parent_id: caps.subtasks_read.then_some(canonical_parent_id).flatten(),
@@ -1898,7 +2170,9 @@ fn merge_remote_into_canonical(
     if supports_deadline(kind) {
         canonical.deadline_date = remote.deadline_date;
     }
-    if caps.recurrence_read {
+    if caps.recurrence_read
+        && (!remote.completed || (canonical.recurrence.is_none() && remote.recurrence.is_some()))
+    {
         canonical.recurrence = remote.recurrence.clone();
     }
     if caps.starred {
@@ -2402,4 +2676,177 @@ fn topological_sort(
     }
 
     ordered
+}
+
+fn schedule_date_and_time(schedule: &TaskSchedule) -> Option<(NaiveDate, Option<NaiveTime>)> {
+    match schedule {
+        TaskSchedule::Unscheduled => None,
+        TaskSchedule::AllDay { date } => Some((*date, None)),
+        TaskSchedule::Timed { date, time, .. } => {
+            let truncated =
+                NaiveTime::from_hms_opt(time.hour(), time.minute(), time.second()).unwrap_or(*time);
+            Some((*date, Some(truncated)))
+        }
+    }
+}
+
+fn schedule_time_of_day(schedule: &TaskSchedule) -> Option<NaiveTime> {
+    schedule_date_and_time(schedule).and_then(|(_, time)| time)
+}
+
+fn is_rollover_successor(prev: &CanonicalTask, candidate: &CanonicalTask) -> bool {
+    if prev.deleted_at.is_some()
+        || !prev.completed
+        || candidate.deleted_at.is_some()
+        || candidate.completed
+    {
+        return false;
+    }
+    let (Some(prev_rule), Some(cand_rule)) =
+        (prev.recurrence.as_ref(), candidate.recurrence.as_ref())
+    else {
+        return false;
+    };
+    if !prev_rule.same_series_pattern(cand_rule) {
+        return false;
+    }
+    if normalize_title(&prev.title) != normalize_title(&candidate.title) {
+        return false;
+    }
+    let (Some((prev_date, prev_time)), Some((cand_date, cand_time))) = (
+        schedule_date_and_time(&prev.schedule),
+        schedule_date_and_time(&candidate.schedule),
+    ) else {
+        return false;
+    };
+    if prev_time != cand_time || cand_date <= prev_date {
+        return false;
+    }
+    if prev_rule
+        .next_occurrence_dates(prev_date)
+        .contains(&cand_date)
+    {
+        return true;
+    }
+    if let Some(completed_at) = prev.completed_at {
+        let done_date = completed_at.date_naive();
+        if done_date > prev_date
+            && let Some(threshold) = done_date.pred_opt()
+        {
+            let mut cur = prev_date;
+            for _ in 0..400 {
+                let Some(next) = prev_rule.next_occurrence_date(cur) else {
+                    break;
+                };
+                if next >= threshold {
+                    if next == cand_date {
+                        return true;
+                    }
+                    if let Some(after) = prev_rule.next_occurrence_date(next)
+                        && after == cand_date
+                    {
+                        return true;
+                    }
+                    break;
+                }
+                cur = next;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_recurring_rollover_writes(
+    endpoints: &[EndpointCtx],
+    canonical_map: &BTreeMap<String, CanonicalTask>,
+    bindings_by_canonical: &BindingsByCanonical,
+    local_tombstones: &[(String, Vec<EndpointKey>)],
+    planned_deletes: &[PlannedDelete],
+    planned_writes: Vec<PlannedWrite>,
+) -> Vec<PlannedWrite> {
+    let tombstoned_ids: HashSet<&str> =
+        local_tombstones.iter().map(|(id, _)| id.as_str()).collect();
+    let deleting_on_ep: HashSet<(usize, &str)> = planned_deletes
+        .iter()
+        .map(|pd| (pd.target_idx, pd.canonical_id.as_str()))
+        .collect();
+    let completing_updates: HashSet<(usize, String)> = planned_writes
+        .iter()
+        .filter_map(|w| match &w.op {
+            WriteOp::Update { prev_remote, .. }
+                if !prev_remote.completed
+                    && canonical_map
+                        .get(&w.canonical_id)
+                        .is_some_and(|c| c.completed) =>
+            {
+                Some((w.endpoint_idx, w.canonical_id.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut used_predecessors: HashSet<(usize, String)> = HashSet::new();
+    let mut resolved = Vec::with_capacity(planned_writes.len());
+
+    for write in planned_writes {
+        let ep = &endpoints[write.endpoint_idx];
+        if !matches!(write.op, WriteOp::Create) || !ep.caps.recurrence_write {
+            resolved.push(write);
+            continue;
+        }
+        let Some(candidate) = canonical_map.get(&write.canonical_id) else {
+            resolved.push(write);
+            continue;
+        };
+        if candidate.deleted_at.is_some() || candidate.completed || candidate.recurrence.is_none() {
+            resolved.push(write);
+            continue;
+        }
+
+        let ep_key = (ep.provider_id.clone(), ep.list_id.clone());
+        let matched_prev = canonical_map.values().find(|prev| {
+            if prev.id == candidate.id
+                || prev.deleted_at.is_some()
+                || !prev.completed
+                || tombstoned_ids.contains(prev.id.as_str())
+                || deleting_on_ep.contains(&(write.endpoint_idx, prev.id.as_str()))
+                || used_predecessors.contains(&(write.endpoint_idx, prev.id.clone()))
+            {
+                return false;
+            }
+            let Some(binding) = bindings_by_canonical
+                .get(&prev.id)
+                .and_then(|m| m.get(&ep_key))
+            else {
+                return false;
+            };
+            match ep.observed.get(&binding.remote_task_id) {
+                Some(RemoteOutcome::Deleted { .. }) => return false,
+                Some(RemoteOutcome::Present(ep_rt))
+                    if !ep_rt.completed && ep_rt.recurrence.is_none() =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+            is_rollover_successor(prev, candidate)
+        });
+
+        if let Some(prev) = matched_prev {
+            used_predecessors.insert((write.endpoint_idx, prev.id.clone()));
+            if completing_updates.contains(&(write.endpoint_idx, prev.id.clone())) {
+                resolved.push(PlannedWrite {
+                    canonical_id: write.canonical_id,
+                    endpoint_idx: write.endpoint_idx,
+                    op: WriteOp::CreateOrBindRollover,
+                });
+            }
+            // Otherwise, the predecessor completed earlier on this endpoint; leave unbound so
+            // a future poll binds the delayed rollover occurrence instead of duplicating it.
+        } else {
+            resolved.push(write);
+        }
+    }
+
+    resolved
 }

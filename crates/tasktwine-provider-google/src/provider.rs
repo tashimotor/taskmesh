@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration as StdDuration, Instant};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tasktwine_core::config::{DEFAULT_GOOGLE_ACCOUNT, DEFAULT_GOOGLE_LIST, validate_account_name};
@@ -362,7 +362,12 @@ impl TaskProvider for GoogleTasksMcpProvider {
             args.insert("description".to_string(), json!(notes));
         }
         apply_schedule_fields(&mut args, &task.schedule)?;
-        apply_recurrence_and_deadline(&mut args, task.recurrence.as_ref(), task.deadline_date)?;
+        apply_recurrence_and_deadline(
+            &mut args,
+            effective_google_recurrence(task),
+            task.recurrence.is_some(),
+            task.deadline_date,
+        )?;
         args.insert("starred".to_string(), json!(task.starred));
         // Google Tasks MCP rejects parentTaskId on create_task; subtasks are read-only.
 
@@ -381,25 +386,69 @@ impl TaskProvider for GoogleTasksMcpProvider {
         _remote_parent_id: Option<&str>,
         _suppress_alarm: bool,
     ) -> Result<RemoteTask> {
-        let mut args = Map::new();
-        args.insert("taskId".to_string(), json!(remote_task_id));
-        args.insert("title".to_string(), json!(task.title));
-        // Always target only the single occurrence so snoozing or rescheduling never rewrites the series.
-        args.insert("updateSeries".to_string(), json!(false));
-        if let Some(notes) = &task.notes {
-            args.insert("description".to_string(), json!(notes));
-        }
-        // Optional string/object fields are omitted when unset because the MCP schema rejects JSON null
-        // values and exposes no separate clear mask for scheduledDate, scheduledTime, or timeZone.
-        apply_schedule_fields(&mut args, &task.schedule)?;
-        apply_recurrence_and_deadline(&mut args, task.recurrence.as_ref(), task.deadline_date)?;
-        args.insert("starred".to_string(), json!(task.starred));
+        self.update_task_in_place(list_id, remote_task_id, task, false, None)
+            .await
+    }
 
-        let payload = self
-            .client
-            .call_tool("update_task", Value::Object(args))
-            .await?;
-        parse_remote_task(unwrap_task_object(&payload), list_id, &self.provider_id)
+    async fn update_task_with_prev_recurrence(
+        &self,
+        list_id: &str,
+        remote_task_id: &str,
+        task: &CanonicalTask,
+        prev_recurrence: Option<&RecurrenceRule>,
+        remote_parent_id: Option<&str>,
+        suppress_alarm: bool,
+    ) -> Result<RemoteTask> {
+        let prev_norm = prev_recurrence.map(RecurrenceRule::normalized);
+        let next_eff = effective_google_recurrence(task);
+        let next_norm = next_eff.map(RecurrenceRule::normalized);
+
+        match (prev_norm, next_norm) {
+            (None, None) => {
+                self.update_task_in_place(list_id, remote_task_id, task, false, None)
+                    .await
+            }
+            (Some(a), Some(b)) if a == b => {
+                self.update_task_in_place(list_id, remote_task_id, task, false, None)
+                    .await
+            }
+            (Some(_), Some(_)) => {
+                self.update_task_in_place(list_id, remote_task_id, task, true, next_eff)
+                    .await
+            }
+            (None, Some(_)) | (Some(_), None) => {
+                if task.completed {
+                    return self
+                        .update_task_in_place(list_id, remote_task_id, task, false, None)
+                        .await;
+                }
+                if self.is_v1self {
+                    return Err(TaskTwineError::Provider {
+                        provider: self.provider_id.clone(),
+                        message: "converting a Google task between recurring and non-recurring requires delete_task, which is unavailable on the /mcp/v1self endpoint".to_string(),
+                    });
+                }
+                let created = self
+                    .create_task(list_id, task, remote_parent_id, suppress_alarm)
+                    .await?;
+                match self
+                    .delete_task_with_series(remote_task_id, prev_recurrence.is_some())
+                    .await
+                {
+                    Ok(()) | Err(TaskTwineError::NotFound(_)) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            provider = %self.provider_id,
+                            old_task_id = %remote_task_id,
+                            new_task_id = %created.remote_id,
+                            error = %err,
+                            "failed to delete replaced Google task after recurrence conversion"
+                        );
+                    }
+                }
+                Ok(created)
+            }
+        }
     }
 
     async fn set_completed(
@@ -421,6 +470,49 @@ impl TaskProvider for GoogleTasksMcpProvider {
     }
 
     async fn delete_task(&self, _list_id: &str, remote_task_id: &str) -> Result<()> {
+        self.delete_task_with_series(remote_task_id, false).await
+    }
+}
+
+impl GoogleTasksMcpProvider {
+    async fn update_task_in_place(
+        &self,
+        list_id: &str,
+        remote_task_id: &str,
+        task: &CanonicalTask,
+        update_series: bool,
+        recurrence_to_send: Option<&RecurrenceRule>,
+    ) -> Result<RemoteTask> {
+        let mut args = Map::new();
+        args.insert("taskId".to_string(), json!(remote_task_id));
+        args.insert("title".to_string(), json!(task.title));
+        args.insert("updateSeries".to_string(), json!(update_series));
+        if let Some(notes) = &task.notes {
+            args.insert("description".to_string(), json!(notes));
+        }
+        // Optional string/object fields are omitted when unset because the MCP schema rejects JSON null
+        // values and exposes no separate clear mask for scheduledDate, scheduledTime, or timeZone.
+        apply_schedule_fields(&mut args, &task.schedule)?;
+        apply_recurrence_and_deadline(
+            &mut args,
+            recurrence_to_send,
+            task.recurrence.is_some(),
+            task.deadline_date,
+        )?;
+        args.insert("starred".to_string(), json!(task.starred));
+
+        let payload = self
+            .client
+            .call_tool("update_task", Value::Object(args))
+            .await?;
+        parse_remote_task(unwrap_task_object(&payload), list_id, &self.provider_id)
+    }
+
+    async fn delete_task_with_series(
+        &self,
+        remote_task_id: &str,
+        delete_series: bool,
+    ) -> Result<()> {
         if self.is_v1self {
             return Err(TaskTwineError::Provider {
                 provider: self.provider_id.clone(),
@@ -431,7 +523,7 @@ impl TaskProvider for GoogleTasksMcpProvider {
             .client
             .call_tool(
                 "delete_task",
-                json!({ "taskId": remote_task_id, "deleteSeries": false }),
+                json!({ "taskId": remote_task_id, "deleteSeries": delete_series }),
             )
             .await?;
         Ok(())
@@ -488,15 +580,23 @@ fn apply_schedule_fields(args: &mut Map<String, Value>, schedule: &TaskSchedule)
     Ok(())
 }
 
+fn effective_google_recurrence(task: &CanonicalTask) -> Option<&RecurrenceRule> {
+    if task.completed || matches!(task.schedule, TaskSchedule::Unscheduled) {
+        return None;
+    }
+    task.recurrence.as_ref()
+}
+
 fn apply_recurrence_and_deadline(
     args: &mut Map<String, Value>,
-    recurrence: Option<&RecurrenceRule>,
+    recurrence_to_send: Option<&RecurrenceRule>,
+    has_recurrence: bool,
     deadline_date: Option<NaiveDate>,
 ) -> Result<()> {
-    if let Some(rule) = recurrence {
+    if let Some(rule) = recurrence_to_send {
         // Google Tasks API rejects payloads combining recurrenceRule with deadlineDate.
         args.insert("recurrenceRule".to_string(), recurrence_to_mcp(rule)?);
-    } else if let Some(deadline) = deadline_date {
+    } else if !has_recurrence && let Some(deadline) = deadline_date {
         args.insert(
             "deadlineDate".to_string(),
             json!(deadline.format("%Y-%m-%d").to_string()),
@@ -561,7 +661,18 @@ fn parse_remote_task(obj: &Value, fallback_list_id: &str, provider_id: &str) -> 
     };
 
     let recurrence = match obj.get("recurrenceRule") {
-        Some(val) if !val.is_null() => Some(recurrence_from_mcp(val)?),
+        Some(val) if !val.is_null() => {
+            let mut rule = recurrence_from_mcp(val)?;
+            if let Some(weekly) = rule.weekly_schedule.as_mut()
+                && weekly.days_of_week.is_empty()
+                && let TaskSchedule::AllDay { date } | TaskSchedule::Timed { date, .. } = schedule
+            {
+                weekly
+                    .days_of_week
+                    .push(chrono_to_day_of_week(date.weekday()));
+            }
+            Some(rule)
+        }
         _ => None,
     };
 
@@ -642,6 +753,18 @@ fn parse_schedule(obj: &Value, provider_id: &str) -> Result<TaskSchedule> {
             })
         }
         None => Ok(TaskSchedule::AllDay { date }),
+    }
+}
+
+fn chrono_to_day_of_week(weekday: Weekday) -> DayOfWeek {
+    match weekday {
+        Weekday::Mon => DayOfWeek::Monday,
+        Weekday::Tue => DayOfWeek::Tuesday,
+        Weekday::Wed => DayOfWeek::Wednesday,
+        Weekday::Thu => DayOfWeek::Thursday,
+        Weekday::Fri => DayOfWeek::Friday,
+        Weekday::Sat => DayOfWeek::Saturday,
+        Weekday::Sun => DayOfWeek::Sunday,
     }
 }
 

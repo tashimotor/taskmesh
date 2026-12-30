@@ -233,8 +233,8 @@ fn capabilities_reflect_subtasks_sqlite_availability() {
     );
     let caps = enabled.capabilities();
     assert!(caps.due_time);
-    assert!(!caps.recurrence_read);
-    assert!(!caps.recurrence_write);
+    assert!(caps.recurrence_read);
+    assert!(caps.recurrence_write);
     assert!(caps.subtasks_read);
     assert!(!caps.subtasks_write);
     assert!(caps.delete);
