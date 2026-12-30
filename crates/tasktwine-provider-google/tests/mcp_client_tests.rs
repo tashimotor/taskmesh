@@ -1479,3 +1479,244 @@ async fn ensure_container_skips_list_call_for_default_and_caches_named_lists() {
     assert!(matches!(missing, TaskTwineError::NotFound(_)));
     assert_eq!(*list_calls.lock().unwrap(), 2);
 }
+
+#[tokio::test]
+async fn update_task_with_prev_recurrence_handles_all_transitions_and_create_guards() {
+    let store = Arc::new(MemoryTokenStore::new());
+    store
+        .save_token("default", &sample_token("tok-1", Some("ref-1"), 3600))
+        .unwrap();
+
+    let recorded_calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let calls_ref = Arc::clone(&recorded_calls);
+    let next_created = Arc::new(Mutex::new(1u32));
+    let next_ref = Arc::clone(&next_created);
+
+    let server = MockServer::spawn(move |req| {
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        match body.get("method").and_then(Value::as_str) {
+            Some("initialize") => init_response(body["id"].clone(), "sess-rec", "2025-03-26"),
+            Some("notifications/initialized") => MockResponse::empty(202),
+            Some("tools/call") => {
+                let name = body["params"]["name"].as_str().unwrap().to_string();
+                let args = body["params"]["arguments"].clone();
+                calls_ref.lock().unwrap().push((name.clone(), args.clone()));
+
+                let result_payload = match name.as_str() {
+                    "create_task" => {
+                        let mut n = next_ref.lock().unwrap();
+                        let id = format!("created-{n}");
+                        *n += 1;
+                        json!({
+                            "id": id,
+                            "taskListId": "~default",
+                            "title": args["title"],
+                            "state": "UNCOMPLETED",
+                            "recurrenceRule": args.get("recurrenceRule").cloned().unwrap_or(Value::Null),
+                        })
+                    }
+                    "update_task" => {
+                        json!({
+                            "id": args["taskId"],
+                            "taskListId": "~default",
+                            "title": args["title"],
+                            "state": "UNCOMPLETED",
+                            "recurrenceRule": args.get("recurrenceRule").cloned().unwrap_or(Value::Null),
+                        })
+                    }
+                    "delete_task" => json!({ "deleted": true }),
+                    other => panic!("unexpected tool: {other}"),
+                };
+
+                MockResponse::json(
+                    200,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": { "structuredContent": result_payload }
+                    }),
+                )
+            }
+            other => panic!("unexpected method: {other:?}"),
+        }
+    });
+
+    let tm = make_token_manager(
+        "default",
+        store.clone(),
+        server.url("/token"),
+        sample_creds("default"),
+    );
+    let provider =
+        GoogleTasksMcpProvider::new("default", make_mcp_client(server.url("/mcp/v1"), tm)).unwrap();
+
+    let daily = RecurrenceRule {
+        interval: Some(1),
+        daily_schedule: Some(DailySchedule {}),
+        ..Default::default()
+    };
+    let daily_end = RecurrenceRule {
+        interval: Some(1),
+        end_date: NaiveDate::from_ymd_opt(2027, 1, 11),
+        daily_schedule: Some(DailySchedule {}),
+        ..Default::default()
+    };
+
+    // 1. None -> None preserves deadlineDate and sets updateSeries: false.
+    let mut plain = sample_canonical("Plain");
+    plain.deadline_date = NaiveDate::from_ymd_opt(2027, 1, 5);
+    let r1 = provider
+        .update_task_with_prev_recurrence("~default", "t-plain", &plain, None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(r1.remote_id, "t-plain");
+
+    // 2. Some(R1) -> Some(R1) updates single occurrence without recurrenceRule or deadlineDate.
+    let mut same = sample_canonical("Same series");
+    same.recurrence = Some(daily.clone());
+    same.deadline_date = NaiveDate::from_ymd_opt(2027, 1, 5);
+    let r2 = provider
+        .update_task_with_prev_recurrence(
+            "~default",
+            "t-same",
+            &same,
+            Some(&RecurrenceRule {
+                interval: None,
+                daily_schedule: Some(DailySchedule {}),
+                ..Default::default()
+            }),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.remote_id, "t-same");
+
+    // 3. Some(R1) -> Some(R2) updates series with updateSeries: true and new recurrenceRule.
+    let mut changed = sample_canonical("Changed series");
+    changed.recurrence = Some(daily_end.clone());
+    changed.deadline_date = NaiveDate::from_ymd_opt(2027, 1, 5);
+    let r3 = provider
+        .update_task_with_prev_recurrence(
+            "~default",
+            "t-changed",
+            &changed,
+            Some(&daily),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.remote_id, "t-changed");
+
+    // 4. None -> Some(R) creates recurring task and deletes old single task (deleteSeries: false).
+    let r4 = provider
+        .update_task_with_prev_recurrence("~default", "t-old-plain", &changed, None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(r4.remote_id, "created-1");
+
+    // 5. Some(R) -> None creates plain task and deletes old series (deleteSeries: true).
+    let r5 = provider
+        .update_task_with_prev_recurrence(
+            "~default",
+            "t-old-rec",
+            &plain,
+            Some(&daily_end),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r5.remote_id, "created-2");
+
+    // 6. create_task omits recurrenceRule for completed or unscheduled tasks.
+    let mut completed_rec = changed.clone();
+    completed_rec.completed = true;
+    provider
+        .create_task("~default", &completed_rec, None, true)
+        .await
+        .unwrap();
+
+    let mut unsched_rec = changed.clone();
+    unsched_rec.schedule = TaskSchedule::Unscheduled;
+    provider
+        .create_task("~default", &unsched_rec, None, false)
+        .await
+        .unwrap();
+
+    {
+        let recorded = recorded_calls.lock().unwrap();
+        assert_eq!(recorded.len(), 9);
+
+        assert_eq!(recorded[0].0, "update_task");
+        assert_eq!(recorded[0].1["updateSeries"], false);
+        assert_eq!(recorded[0].1["deadlineDate"], "2027-01-05");
+        assert!(recorded[0].1.get("recurrenceRule").is_none());
+
+        assert_eq!(recorded[1].0, "update_task");
+        assert_eq!(recorded[1].1["updateSeries"], false);
+        assert!(recorded[1].1.get("recurrenceRule").is_none());
+        assert!(recorded[1].1.get("deadlineDate").is_none());
+
+        assert_eq!(recorded[2].0, "update_task");
+        assert_eq!(recorded[2].1["updateSeries"], true);
+        assert_eq!(
+            recorded[2].1["recurrenceRule"],
+            json!({ "interval": 1, "endDate": "2027-01-11", "dailySchedule": {} })
+        );
+        assert!(recorded[2].1.get("deadlineDate").is_none());
+
+        assert_eq!(recorded[3].0, "create_task");
+        assert_eq!(
+            recorded[3].1["recurrenceRule"],
+            json!({ "interval": 1, "endDate": "2027-01-11", "dailySchedule": {} })
+        );
+        assert_eq!(recorded[4].0, "delete_task");
+        assert_eq!(
+            recorded[4].1,
+            json!({ "taskId": "t-old-plain", "deleteSeries": false })
+        );
+
+        assert_eq!(recorded[5].0, "create_task");
+        assert!(recorded[5].1.get("recurrenceRule").is_none());
+        assert_eq!(recorded[5].1["deadlineDate"], "2027-01-05");
+        assert_eq!(recorded[6].0, "delete_task");
+        assert_eq!(
+            recorded[6].1,
+            json!({ "taskId": "t-old-rec", "deleteSeries": true })
+        );
+
+        assert_eq!(recorded[7].0, "create_task");
+        assert!(recorded[7].1.get("recurrenceRule").is_none());
+        assert!(recorded[7].1.get("deadlineDate").is_none());
+
+        assert_eq!(recorded[8].0, "create_task");
+        assert!(recorded[8].1.get("recurrenceRule").is_none());
+        assert!(recorded[8].1.get("deadlineDate").is_none());
+    }
+
+    // 7. /mcp/v1self rejects mode conversions without issuing create_task.
+    let v1self_tm = make_token_manager(
+        "default",
+        store,
+        server.url("/token"),
+        sample_creds("default"),
+    );
+    let v1self = GoogleTasksMcpProvider::new(
+        "default",
+        make_mcp_client(server.url("/mcp/v1self"), v1self_tm),
+    )
+    .unwrap();
+    let err_to_rec = v1self
+        .update_task_with_prev_recurrence("~default", "t-1", &changed, None, None, false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err_to_rec, TaskTwineError::Provider { .. }));
+    let err_to_plain = v1self
+        .update_task_with_prev_recurrence("~default", "t-2", &plain, Some(&daily_end), None, false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err_to_plain, TaskTwineError::Provider { .. }));
+    assert_eq!(recorded_calls.lock().unwrap().len(), 9);
+}

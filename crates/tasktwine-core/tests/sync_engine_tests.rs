@@ -9,8 +9,8 @@ use tasktwine_core::config::{
 use tasktwine_core::engine::{SyncEngine, SyncOptions};
 use tasktwine_core::error::{Result, TaskTwineError};
 use tasktwine_core::model::{
-    CanonicalTask, DailySchedule, RecurrenceRule, RemoteList, RemoteTask, SyncEvent, TaskSchedule,
-    TriggerKind,
+    CanonicalTask, DailySchedule, DayOfWeek, MonthlySchedule, RecurrenceRule, RemoteList,
+    RemoteTask, SyncEvent, TaskSchedule, TriggerKind, WeeklySchedule,
 };
 use tasktwine_core::provider::{FetchScope, ProviderCapabilities, ProviderKind, TaskProvider};
 use tasktwine_core::store::StateStore;
@@ -68,6 +68,9 @@ struct MockState {
     fail_set_completed: bool,
     drop_parent_on_write: bool,
     create_ignores_completed: bool,
+    replace_on_recurrence_mode_change: bool,
+    strip_recurrence_on_complete: bool,
+    spawn_next_on_complete: bool,
 }
 
 #[derive(Clone)]
@@ -96,6 +99,9 @@ impl MockProvider {
                 fail_set_completed: false,
                 drop_parent_on_write: false,
                 create_ignores_completed: false,
+                replace_on_recurrence_mode_change: false,
+                strip_recurrence_on_complete: false,
+                spawn_next_on_complete: false,
             })),
         }
     }
@@ -180,6 +186,21 @@ impl MockProvider {
     fn set_create_ignores_completed(&self, enabled: bool) {
         let mut s = self.state.lock().unwrap();
         s.create_ignores_completed = enabled;
+    }
+
+    fn set_replace_on_recurrence_mode_change(&self, enabled: bool) {
+        let mut s = self.state.lock().unwrap();
+        s.replace_on_recurrence_mode_change = enabled;
+    }
+
+    fn set_strip_recurrence_on_complete(&self, enabled: bool) {
+        let mut s = self.state.lock().unwrap();
+        s.strip_recurrence_on_complete = enabled;
+    }
+
+    fn set_spawn_next_on_complete(&self, enabled: bool) {
+        let mut s = self.state.lock().unwrap();
+        s.spawn_next_on_complete = enabled;
     }
 
     fn replace_list(&self, old_id: &str, new_id: &str, title: &str, is_default: bool) {
@@ -439,6 +460,39 @@ impl TaskProvider for MockProvider {
         Ok(updated)
     }
 
+    async fn update_task_with_prev_recurrence(
+        &self,
+        list_id: &str,
+        remote_task_id: &str,
+        task: &CanonicalTask,
+        prev_recurrence: Option<&RecurrenceRule>,
+        remote_parent_id: Option<&str>,
+        suppress_alarm: bool,
+    ) -> Result<RemoteTask> {
+        let replace = {
+            let s = self.state.lock().unwrap();
+            s.replace_on_recurrence_mode_change
+                && !task.completed
+                && prev_recurrence.is_some() != task.recurrence.is_some()
+        };
+        if !replace {
+            return self
+                .update_task(
+                    list_id,
+                    remote_task_id,
+                    task,
+                    remote_parent_id,
+                    suppress_alarm,
+                )
+                .await;
+        }
+        let created = self
+            .create_task(list_id, task, remote_parent_id, suppress_alarm)
+            .await?;
+        self.delete_task(list_id, remote_task_id).await?;
+        Ok(created)
+    }
+
     async fn set_completed(
         &self,
         list_id: &str,
@@ -457,14 +511,78 @@ impl TaskProvider for MockProvider {
                 message: "transient set_completed failure".to_string(),
             });
         }
+        let spawn_next = s.spawn_next_on_complete;
+        let strip_rec = s.strip_recurrence_on_complete;
         let key = (list_id.to_string(), remote_task_id.to_string());
-        let existing = s
-            .tasks
-            .get_mut(&key)
-            .ok_or_else(|| TaskTwineError::NotFound(remote_task_id.to_string()))?;
-        existing.completed = completed;
-        existing.completed_at = completed.then(Utc::now);
-        Ok(existing.clone())
+        let (result_task, spawned) = {
+            let existing = s
+                .tasks
+                .get_mut(&key)
+                .ok_or_else(|| TaskTwineError::NotFound(remote_task_id.to_string()))?;
+            let spawned = if completed
+                && spawn_next
+                && let Some(rule) = existing.recurrence.clone()
+            {
+                let next_schedule = match &existing.schedule {
+                    TaskSchedule::Unscheduled => None,
+                    TaskSchedule::AllDay { date } => rule
+                        .next_occurrence_date(*date)
+                        .map(|d| TaskSchedule::AllDay { date: d }),
+                    TaskSchedule::Timed {
+                        date,
+                        time,
+                        timezone,
+                    } => rule
+                        .next_occurrence_date(*date)
+                        .map(|d| TaskSchedule::Timed {
+                            date: d,
+                            time: *time,
+                            timezone: timezone.clone(),
+                        }),
+                };
+                next_schedule.map(|schedule| RemoteTask {
+                    remote_id: String::new(),
+                    list_id: existing.list_id.clone(),
+                    title: existing.title.clone(),
+                    notes: existing.notes.clone(),
+                    completed: false,
+                    completed_at: None,
+                    schedule,
+                    deadline_date: None,
+                    recurrence: Some(rule),
+                    starred: existing.starred,
+                    priority: existing.priority,
+                    remote_parent_id: existing.remote_parent_id.clone(),
+                    position: existing.position.clone(),
+                    link: None,
+                    modified_at: existing.modified_at,
+                    deleted: false,
+                })
+            } else {
+                None
+            };
+            existing.completed = completed;
+            existing.completed_at = completed.then(Utc::now);
+            if completed && strip_rec {
+                existing.recurrence = None;
+            }
+            (existing.clone(), spawned)
+        };
+        if let Some(mut next_task) = spawned {
+            let next_id = loop {
+                let candidate = format!("{}-{}", s.id_prefix, s.next_id);
+                s.next_id += 1;
+                if !s
+                    .tasks
+                    .contains_key(&(list_id.to_string(), candidate.clone()))
+                {
+                    break candidate;
+                }
+            };
+            next_task.remote_id = next_id.clone();
+            s.tasks.insert((list_id.to_string(), next_id), next_task);
+        }
+        Ok(result_task)
     }
 
     async fn delete_task(&self, list_id: &str, remote_task_id: &str) -> Result<()> {
@@ -2767,4 +2885,584 @@ async fn partial_failure_of_set_completed_after_create_recovers_without_duplicat
     assert_eq!(r3.reopened, 0);
     assert_eq!(r3.deleted, 0);
     assert_eq!(r3.conflicts, 0);
+}
+
+struct TempStateDb(std::path::PathBuf);
+
+impl TempStateDb {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "tasktwine-sync-rec-{}.sqlite3",
+            uuid::Uuid::new_v4()
+        ));
+        Self(path)
+    }
+}
+
+impl Drop for TempStateDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(format!("{}-wal", self.0.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", self.0.display()));
+    }
+}
+
+fn make_setup_with_db(
+    db_path: &std::path::Path,
+    config: AppConfig,
+    google_caps: ProviderCapabilities,
+    apple_caps: ProviderCapabilities,
+) -> (SyncEngine, MockProvider, MockProvider) {
+    let google = MockProvider::new("google:default", ProviderKind::Google, google_caps, "g");
+    google.add_list("~default", "My Tasks", true);
+    let apple = MockProvider::new("apple", ProviderKind::Apple, apple_caps, "a");
+    apple.add_list("list-apple", "Google Tasks", false);
+
+    let mut providers: HashMap<String, Arc<dyn TaskProvider>> = HashMap::new();
+    providers.insert("google:default".to_string(), Arc::new(google.clone()));
+    providers.insert("apple".to_string(), Arc::new(apple.clone()));
+
+    let store = StateStore::open(db_path).unwrap();
+    let engine = SyncEngine::new(config, store, providers);
+    (engine, google, apple)
+}
+
+#[tokio::test]
+async fn apple_recurring_reminder_creates_recurring_google_task() {
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+
+    let rule = RecurrenceRule {
+        interval: Some(1),
+        end_date: NaiveDate::from_ymd_opt(2027, 1, 11),
+        daily_schedule: Some(DailySchedule {}),
+        ..Default::default()
+    };
+    let mut rem = make_remote("list-apple", "a-report", "Доклад");
+    rem.schedule = TaskSchedule::Timed {
+        date: NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+        time: NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+        timezone: "Europe/Moscow".to_string(),
+    };
+    rem.recurrence = Some(rule.clone());
+    apple.insert_task(rem);
+
+    let r1 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r1.created, 1);
+
+    let g_tasks = google.tasks_in_list("~default");
+    assert_eq!(g_tasks.len(), 1);
+    assert_eq!(g_tasks[0].title, "Доклад");
+    assert_eq!(g_tasks[0].recurrence, Some(rule));
+
+    let r2 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r2.created, 0);
+    assert_eq!(r2.updated, 0);
+}
+
+#[tokio::test]
+async fn existing_non_recurring_google_task_upgrades_and_updates_binding_remote_id() {
+    let db = TempStateDb::new();
+    let (engine, google, apple) = make_setup_with_db(
+        &db.0,
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+    google.set_replace_on_recurrence_mode_change(true);
+
+    let schedule = TaskSchedule::Timed {
+        date: NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+        time: NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+        timezone: "Europe/Moscow".to_string(),
+    };
+    let mut g_plain = make_remote("~default", "g-old", "Доклад");
+    g_plain.schedule = schedule.clone();
+    g_plain.modified_at = Some(ts(1_800_000_000));
+    google.insert_task(g_plain);
+
+    let mut a_plain = make_remote("list-apple", "a-1", "Доклад");
+    a_plain.schedule = schedule;
+    a_plain.modified_at = Some(ts(1_800_000_000));
+    apple.insert_task(a_plain);
+
+    let r1 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r1.created, 0);
+    assert_eq!(r1.updated, 0);
+
+    let rule = RecurrenceRule {
+        interval: Some(1),
+        end_date: NaiveDate::from_ymd_opt(2027, 1, 11),
+        daily_schedule: Some(DailySchedule {}),
+        ..Default::default()
+    };
+    apple.mutate_task("list-apple", "a-1", |t| {
+        t.recurrence = Some(rule.clone());
+        t.modified_at = Some(ts(1_800_000_100));
+    });
+
+    let r2 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r2.updated, 1);
+
+    assert!(google.get_stored_task("~default", "g-old").is_none());
+    let g_tasks = google.tasks_in_list("~default");
+    assert_eq!(g_tasks.len(), 1);
+    assert_ne!(g_tasks[0].remote_id, "g-old");
+    assert_eq!(g_tasks[0].recurrence, Some(rule));
+
+    let store = StateStore::open_read_only(&db.0).unwrap();
+    let bindings = store.list_bindings_for_group("default").unwrap();
+    let g_binding = bindings
+        .iter()
+        .find(|b| b.provider_id == "google:default")
+        .unwrap();
+    assert_eq!(g_binding.remote_task_id, g_tasks[0].remote_id);
+
+    let r3 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r3.created, 0);
+    assert_eq!(r3.updated, 0);
+    assert_eq!(r3.deleted, 0);
+}
+
+#[tokio::test]
+async fn google_recurring_task_syncs_edits_and_removal_bidirectionally_with_apple() {
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+    google.set_replace_on_recurrence_mode_change(true);
+
+    let initial_rule = RecurrenceRule {
+        interval: Some(1),
+        daily_schedule: Some(DailySchedule {}),
+        ..Default::default()
+    };
+    let mut g_rec = make_remote("~default", "g-rec", "Standup");
+    g_rec.schedule = TaskSchedule::Timed {
+        date: NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+        time: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+        timezone: "Europe/Moscow".to_string(),
+    };
+    g_rec.recurrence = Some(initial_rule.clone());
+    g_rec.modified_at = Some(ts(1_800_000_000));
+    google.insert_task(g_rec);
+
+    engine.sync(default_opts()).await.unwrap();
+    let a_id = apple.tasks_in_list("list-apple")[0].remote_id.clone();
+    assert_eq!(
+        apple
+            .get_stored_task("list-apple", &a_id)
+            .unwrap()
+            .recurrence,
+        Some(initial_rule)
+    );
+
+    let updated_rule = RecurrenceRule {
+        interval: Some(1),
+        end_date: NaiveDate::from_ymd_opt(2027, 1, 20),
+        daily_schedule: Some(DailySchedule {}),
+        ..Default::default()
+    };
+    google.mutate_task("~default", "g-rec", |t| {
+        t.recurrence = Some(updated_rule.clone());
+        t.modified_at = Some(ts(1_800_000_100));
+    });
+    engine.sync(default_opts()).await.unwrap();
+    assert_eq!(
+        apple
+            .get_stored_task("list-apple", &a_id)
+            .unwrap()
+            .recurrence,
+        Some(updated_rule)
+    );
+
+    // Removing recurrence on Apple removes it on Google (via replacement).
+    apple.mutate_task("list-apple", &a_id, |t| {
+        t.recurrence = None;
+        t.modified_at = Some(ts(1_800_000_200));
+    });
+    engine.sync(default_opts()).await.unwrap();
+    let g_after = google.tasks_in_list("~default");
+    assert_eq!(g_after.len(), 1);
+    assert_eq!(g_after[0].recurrence, None);
+}
+
+#[tokio::test]
+async fn apple_completion_with_delayed_google_rollover_avoids_duplicate_and_binds_later() {
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+    apple.set_strip_recurrence_on_complete(true);
+    apple.set_spawn_next_on_complete(true);
+
+    let rule = RecurrenceRule {
+        interval: Some(1),
+        end_date: NaiveDate::from_ymd_opt(2027, 1, 11),
+        daily_schedule: Some(DailySchedule {}),
+        ..Default::default()
+    };
+    let mut g1 = make_remote("~default", "g-day1", "Доклад");
+    g1.schedule = TaskSchedule::Timed {
+        date: NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+        time: NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+        timezone: "Europe/Moscow".to_string(),
+    };
+    g1.recurrence = Some(rule.clone());
+    google.insert_task(g1);
+
+    engine.sync(default_opts()).await.unwrap();
+    let a1_id = apple.tasks_in_list("list-apple")[0].remote_id.clone();
+
+    // User completes day 1 on Apple: EventKit strips recurrence on day 1 and spawns day 2 immediately.
+    apple
+        .set_completed("list-apple", &a1_id, true)
+        .await
+        .unwrap();
+
+    // Google delays spawning day 2 until midnight, so the sync must complete day 1 without creating day 2.
+    google.clear_calls();
+    engine.sync(default_opts()).await.unwrap();
+    let g_calls = google.take_calls();
+    assert!(
+        g_calls
+            .iter()
+            .all(|c| !matches!(c, ProviderCall::CreateTask { .. })),
+        "delayed Google rollover must not trigger create_task: {g_calls:?}"
+    );
+    assert_eq!(google.tasks_in_list("~default").len(), 1);
+    assert!(
+        google
+            .get_stored_task("~default", "g-day1")
+            .unwrap()
+            .completed
+    );
+
+    // Repeated poll before Google spawns day 2 still creates nothing.
+    engine.sync(default_opts()).await.unwrap();
+    assert_eq!(google.tasks_in_list("~default").len(), 1);
+
+    // Google later spawns day 2; next sync binds it cleanly with zero duplicates.
+    let mut g2 = make_remote("~default", "g-day2", "Доклад");
+    g2.schedule = TaskSchedule::Timed {
+        date: NaiveDate::from_ymd_opt(2027, 1, 1).unwrap(),
+        time: NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+        timezone: "Europe/Moscow".to_string(),
+    };
+    g2.recurrence = Some(rule);
+    google.insert_task(g2);
+
+    let r_bind = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r_bind.created, 0);
+    assert_eq!(google.tasks_in_list("~default").len(), 2);
+    assert_eq!(apple.tasks_in_list("list-apple").len(), 2);
+}
+
+#[tokio::test]
+async fn apple_completion_with_immediate_google_rollover_binds_in_same_cycle() {
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+    apple.set_strip_recurrence_on_complete(true);
+    apple.set_spawn_next_on_complete(true);
+    google.set_spawn_next_on_complete(true);
+
+    let rule = RecurrenceRule {
+        interval: Some(1),
+        end_date: NaiveDate::from_ymd_opt(2027, 1, 11),
+        daily_schedule: Some(DailySchedule {}),
+        ..Default::default()
+    };
+    let mut g1 = make_remote("~default", "g-day1", "Доклад");
+    g1.schedule = TaskSchedule::Timed {
+        date: NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+        time: NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+        timezone: "Europe/Moscow".to_string(),
+    };
+    g1.recurrence = Some(rule);
+    google.insert_task(g1);
+
+    engine.sync(default_opts()).await.unwrap();
+    let a1_id = apple.tasks_in_list("list-apple")[0].remote_id.clone();
+
+    apple
+        .set_completed("list-apple", &a1_id, true)
+        .await
+        .unwrap();
+
+    google.clear_calls();
+    let r2 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r2.created, 0);
+    assert_eq!(r2.completed, 1);
+    assert!(
+        google
+            .take_calls()
+            .iter()
+            .all(|c| !matches!(c, ProviderCall::CreateTask { .. }))
+    );
+    assert_eq!(google.tasks_in_list("~default").len(), 2);
+    assert_eq!(apple.tasks_in_list("list-apple").len(), 2);
+
+    let r3 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r3.created, 0);
+    assert_eq!(r3.updated, 0);
+    assert_eq!(r3.completed, 0);
+}
+
+#[tokio::test]
+async fn google_completion_with_immediate_apple_rollover_binds_in_same_cycle() {
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+    apple.set_strip_recurrence_on_complete(true);
+    apple.set_spawn_next_on_complete(true);
+    google.set_spawn_next_on_complete(true);
+
+    let rule = RecurrenceRule {
+        interval: Some(1),
+        end_date: NaiveDate::from_ymd_opt(2027, 1, 11),
+        daily_schedule: Some(DailySchedule {}),
+        ..Default::default()
+    };
+    let mut g1 = make_remote("~default", "g-day1", "Доклад");
+    g1.schedule = TaskSchedule::Timed {
+        date: NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+        time: NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+        timezone: "Europe/Moscow".to_string(),
+    };
+    g1.recurrence = Some(rule);
+    google.insert_task(g1);
+
+    engine.sync(default_opts()).await.unwrap();
+    google
+        .set_completed("~default", "g-day1", true)
+        .await
+        .unwrap();
+
+    apple.clear_calls();
+    let r2 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r2.created, 0);
+    assert_eq!(r2.completed, 1);
+    assert!(
+        apple
+            .take_calls()
+            .iter()
+            .all(|c| !matches!(c, ProviderCall::CreateTask { .. }))
+    );
+    assert_eq!(google.tasks_in_list("~default").len(), 2);
+    assert_eq!(apple.tasks_in_list("list-apple").len(), 2);
+
+    let r3 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r3.created, 0);
+    assert_eq!(r3.updated, 0);
+    assert_eq!(r3.completed, 0);
+}
+
+#[tokio::test]
+async fn completed_recurring_task_asymmetry_preserves_canonical_recurrence_without_ping_pong() {
+    let db = TempStateDb::new();
+    let (engine, google, apple) = make_setup_with_db(
+        &db.0,
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+
+    let rule = RecurrenceRule {
+        interval: Some(1),
+        daily_schedule: Some(DailySchedule {}),
+        ..Default::default()
+    };
+    let schedule = TaskSchedule::Timed {
+        date: NaiveDate::from_ymd_opt(2026, 12, 30).unwrap(),
+        time: NaiveTime::from_hms_opt(7, 30, 0).unwrap(),
+        timezone: "Europe/Moscow".to_string(),
+    };
+    let mut g_done = make_remote("~default", "g-done", "Morning habit");
+    g_done.schedule = schedule.clone();
+    g_done.completed = true;
+    g_done.completed_at = Some(ts(1_800_000_000));
+    g_done.recurrence = Some(rule.clone());
+    g_done.modified_at = Some(ts(1_800_000_000));
+    google.insert_task(g_done);
+
+    let mut a_done = make_remote("list-apple", "a-done", "Morning habit");
+    a_done.schedule = schedule;
+    a_done.completed = true;
+    a_done.completed_at = Some(ts(1_800_000_000));
+    a_done.recurrence = None;
+    a_done.modified_at = Some(ts(1_800_000_100));
+    apple.insert_task(a_done);
+
+    let r1 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r1.created, 0);
+    assert_eq!(r1.updated, 0);
+
+    let store = StateStore::open_read_only(&db.0).unwrap();
+    let canonical = store.list_canonical_tasks("default", false).unwrap();
+    assert_eq!(canonical.len(), 1);
+    assert_eq!(canonical[0].recurrence, Some(rule.clone()));
+
+    // Subsequent edit on Apple while completed still preserves canonical and Google recurrence.
+    apple.mutate_task("list-apple", "a-done", |t| {
+        t.title = "Morning habit updated".to_string();
+        t.modified_at = Some(ts(1_800_000_200));
+    });
+    let r2 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r2.updated, 1);
+
+    let canonical_after = store.list_canonical_tasks("default", false).unwrap();
+    assert_eq!(canonical_after[0].recurrence, Some(rule.clone()));
+    assert_eq!(
+        google
+            .get_stored_task("~default", "g-done")
+            .unwrap()
+            .recurrence,
+        Some(rule)
+    );
+
+    let r3 = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r3.created, 0);
+    assert_eq!(r3.updated, 0);
+    assert_eq!(r3.conflicts, 0);
+}
+
+#[tokio::test]
+async fn recurrence_frequency_interval_and_end_date_sync_bidirectionally() {
+    let (engine, google, apple) = make_setup(
+        basic_config(SyncConfig::default()),
+        google_caps(),
+        apple_full_caps(),
+    );
+    google.set_replace_on_recurrence_mode_change(true);
+
+    let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+    let schedule = TaskSchedule::Timed {
+        date: d(2026, 12, 31),
+        time: NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+        timezone: "Europe/Moscow".to_string(),
+    };
+
+    // Google -> Apple: create weekly task with interval 2, specific weekdays, and end date.
+    let weekly_end = RecurrenceRule {
+        interval: Some(2),
+        end_date: Some(d(2027, 2, 28)),
+        weekly_schedule: Some(WeeklySchedule {
+            days_of_week: vec![DayOfWeek::Monday, DayOfWeek::Thursday],
+        }),
+        ..Default::default()
+    };
+    let mut g_task = make_remote("~default", "g-bidir", "Sync check");
+    g_task.schedule = schedule;
+    g_task.recurrence = Some(weekly_end.clone());
+    g_task.modified_at = Some(ts(1_800_000_000));
+    google.insert_task(g_task);
+
+    engine.sync(default_opts()).await.unwrap();
+    let a_id = apple.tasks_in_list("list-apple")[0].remote_id.clone();
+    assert_eq!(
+        apple
+            .get_stored_task("list-apple", &a_id)
+            .unwrap()
+            .recurrence,
+        Some(weekly_end)
+    );
+
+    // Apple -> Google: change frequency to monthly, interval 3, and modify end date.
+    let monthly_end = RecurrenceRule {
+        interval: Some(3),
+        end_date: Some(d(2027, 12, 31)),
+        monthly_schedule: Some(MonthlySchedule {
+            day_of_month: Some(15),
+            monthly_day_of_week: None,
+        }),
+        ..Default::default()
+    };
+    apple.mutate_task("list-apple", &a_id, |t| {
+        t.recurrence = Some(monthly_end.clone());
+        t.modified_at = Some(ts(1_800_000_100));
+    });
+    engine.sync(default_opts()).await.unwrap();
+    assert_eq!(
+        google
+            .get_stored_task("~default", "g-bidir")
+            .unwrap()
+            .recurrence,
+        Some(monthly_end)
+    );
+
+    // Google -> Apple: clear end_date so the series repeats indefinitely.
+    let monthly_forever = RecurrenceRule {
+        interval: Some(3),
+        end_date: None,
+        monthly_schedule: Some(MonthlySchedule {
+            day_of_month: Some(15),
+            monthly_day_of_week: None,
+        }),
+        ..Default::default()
+    };
+    google.mutate_task("~default", "g-bidir", |t| {
+        t.recurrence = Some(monthly_forever.clone());
+        t.modified_at = Some(ts(1_800_000_200));
+    });
+    engine.sync(default_opts()).await.unwrap();
+    assert_eq!(
+        apple
+            .get_stored_task("list-apple", &a_id)
+            .unwrap()
+            .recurrence,
+        Some(monthly_forever)
+    );
+
+    // Apple -> Google: set end_date back on an indefinite series.
+    let monthly_rebounded = RecurrenceRule {
+        interval: Some(3),
+        end_date: Some(d(2027, 6, 15)),
+        monthly_schedule: Some(MonthlySchedule {
+            day_of_month: Some(15),
+            monthly_day_of_week: None,
+        }),
+        ..Default::default()
+    };
+    apple.mutate_task("list-apple", &a_id, |t| {
+        t.recurrence = Some(monthly_rebounded.clone());
+        t.modified_at = Some(ts(1_800_000_300));
+    });
+    engine.sync(default_opts()).await.unwrap();
+    assert_eq!(
+        google
+            .get_stored_task("~default", "g-bidir")
+            .unwrap()
+            .recurrence,
+        Some(monthly_rebounded)
+    );
+
+    // Google -> Apple: remove recurrence completely.
+    google.mutate_task("~default", "g-bidir", |t| {
+        t.recurrence = None;
+        t.modified_at = Some(ts(1_800_000_400));
+    });
+    engine.sync(default_opts()).await.unwrap();
+    assert_eq!(
+        apple
+            .get_stored_task("list-apple", &a_id)
+            .unwrap()
+            .recurrence,
+        None
+    );
+
+    let r_noop = engine.sync(default_opts()).await.unwrap();
+    assert_eq!(r_noop.created, 0);
+    assert_eq!(r_noop.updated, 0);
+    assert_eq!(r_noop.deleted, 0);
+    assert_eq!(r_noop.conflicts, 0);
 }

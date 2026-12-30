@@ -45,7 +45,7 @@ Google Tasks fits inside Gmail and Google Calendar, while Apple Reminders powers
 TaskTwine keeps task data aligned across every list in a sync link:
 
 - **Full sync by default**: New sync links synchronize timed tasks, all-day tasks, undated tasks, and completed history in every direction. Optional link filters (`only_scheduled` and `include_completed`) narrow scope only when enabled.
-- **Task details and state**: Titles, notes, completion status, and completed history sync bidirectionally across Google Tasks and Apple Reminders. Google-specific fields (starred state, deadlines for non-recurring tasks, and recurrence rules) sync across linked Google lists and remain untouched when tasks are edited in Apple Reminders.
+- **Task details and state**: Titles, notes, completion status, completed history, and recurrence rules sync bidirectionally across Google Tasks and Apple Reminders. Google-specific fields (starred state and deadlines for non-recurring tasks) sync across linked Google lists and remain untouched when tasks are edited in Apple Reminders.
 - **Schedules and alerts**: Due dates, exact due times with timezones, undated tasks, and snoozed alerts stay aligned across linked lists.
 - **Apple Reminders subtasks**: When you grant optional Full Disk Access, TaskTwine reads parent-child relationships from the local Reminders database in read-only mode. Without Full Disk Access, TaskTwine syncs lists in flat mode.
 - **Non-destructive removal**: Removing a Google account or sync link deletes local configuration and sync state while leaving your Google Tasks and Apple Reminders untouched.
